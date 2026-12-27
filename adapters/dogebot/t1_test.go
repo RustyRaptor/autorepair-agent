@@ -1,0 +1,167 @@
+package dogebot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/RustyRaptor/autorepair-agent/internal/core"
+	"github.com/RustyRaptor/autorepair-agent/internal/daemon"
+	"github.com/RustyRaptor/autorepair-agent/internal/llm"
+	"github.com/RustyRaptor/autorepair-agent/internal/store"
+	"github.com/RustyRaptor/autorepair-agent/internal/upstream"
+)
+
+// simTarget is the simulated environment: a real workspace and quadlet file, a
+// fake host runner, a fake model, and a canary the test can break on purpose.
+type simTarget struct {
+	t         *testing.T
+	root      string
+	workspace string
+	unit      string
+	built     []string
+	testsRun  int
+	testsFail bool
+	canaryErr error
+}
+
+func newSim(t *testing.T) *simTarget {
+	t.Helper()
+	root := t.TempDir()
+	ws := filepath.Join(root, "workspace")
+	solver := filepath.Join(ws, "ejs/src/yt/solver/solvers.ts")
+	if err := os.MkdirAll(filepath.Dir(solver), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(solver, []byte("export const broken = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unit := filepath.Join(root, "dogebot-yt-cipher.container")
+	if err := os.WriteFile(unit, []byte("[Container]\nImage=localhost/cipher:old\nExec=x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &simTarget{t: t, root: root, workspace: ws, unit: unit}
+}
+
+// run emulates the handful of host commands the adapter issues.
+func (s *simTarget) run(_ context.Context, name string, args ...string) ([]byte, error) {
+	line := name + " " + strings.Join(args, " ")
+	switch {
+	case strings.Contains(line, "inspect"):
+		return []byte("true\n"), nil
+	case strings.Contains(line, "systemctl"):
+		return nil, nil
+	case strings.Contains(line, "podman build"):
+		for i, a := range args {
+			if a == "-t" && i+1 < len(args) {
+				s.built = append(s.built, args[i+1])
+			}
+		}
+		return nil, nil
+	case strings.Contains(line, "apply"):
+		// The diff is applied by shadowing the solver with the patched version.
+		return nil, os.WriteFile(filepath.Join(s.workspace, "ejs/src/yt/solver/solvers.ts"), []byte("export const fixed = true\n"), 0o600)
+	case strings.Contains(line, "apply --check"):
+		return nil, nil
+	case strings.Contains(line, "checkout"):
+		return nil, os.WriteFile(filepath.Join(s.workspace, "ejs/src/yt/solver/solvers.ts"), []byte("export const broken = true\n"), 0o600)
+	default:
+		s.testsRun++
+		if s.testsFail {
+			return []byte("Regression: still broken"), errors.New("exit status 1")
+		}
+		return []byte("PASS"), nil
+	}
+}
+
+// patchLoop wires the real phase-4 stack against the simulated target.
+func (s *simTarget) patchLoop() *llm.PatchLoop {
+	q := &Quadlet{Path: s.unit, Unit: "dogebot-yt-cipher.service", Run: s.run}
+	q.CanaryFunc = func(context.Context) error { return s.canaryErr }
+	builder := &CandidateBuilder{
+		Run: s.run, Workspace: s.workspace, SolverPath: "ejs/src/yt/solver/solvers.ts",
+		BaseImage: "localhost/cipher:base", Quadlet: q,
+		Journal: FileJournal{Path: filepath.Join(s.root, "promote.json")},
+	}
+	return &llm.PatchLoop{
+		Budget: 3,
+		Session: func(_ context.Context, _ string) (llm.PatchSession, error) {
+			return &PatchSession{
+				Client: &fakeCompleter{answer: "```diff\ndiff --git a/ejs/src/yt/solver/solvers.ts b/ejs/src/yt/solver/solvers.ts\n+fixed\n```"},
+				Run:    s.run, Workspace: s.workspace, TestCommand: []string{"bun", "test"}, Prompt: "fix",
+			}, nil
+		},
+		Validate: func(p string) error {
+			return upstream.ValidatePatchSurface(p, []string{"ejs/src/yt/solver/solvers.ts"})
+		},
+		Promote: func(ctx context.Context, _ string) error { return builder.Promote(ctx, "phase-4") },
+	}
+}
+
+func (s *simTarget) daemon() *daemon.Daemon {
+	clock := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+	d := &daemon.Daemon{
+		Adapter: New(Config{Bot: "bot"}, WithRunner(s.run)),
+		Store:   store.New(filepath.Join(s.root, "state")),
+		Config:  daemon.DefaultConfig(),
+		Now:     func() time.Time { return clock },
+		Patcher: s.patchLoop(),
+	}
+	if err := d.Store.Save(core.Session{Version: core.SessionVersion, Phase: core.PhasePatchLLM, Incident: "inc"}); err != nil {
+		s.t.Fatal(err)
+	}
+	return d
+}
+
+// T1-1: the loop patches the target end to end.
+func TestT1PatchSucceedsEndToEnd(t *testing.T) {
+	s := newSim(t)
+	d := s.daemon()
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	unit, err := os.ReadFile(s.unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(unit), "autorepair-") {
+		t.Fatalf("candidate not promoted: %s", unit)
+	}
+	session, _ := d.Store.Load()
+	if session.Phase != core.PhaseDetect || session.Incident != "" {
+		t.Fatalf("a successful patch must reset the loop: %+v", session)
+	}
+	if len(s.built) != 1 {
+		t.Fatalf("candidate builds: %v", s.built)
+	}
+}
+
+// T1-2: a canary failure restores the quadlet byte-identical.
+func TestT1CanaryFailureRollsBackByteIdentical(t *testing.T) {
+	s := newSim(t)
+	before, err := os.ReadFile(s.unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.canaryErr = fmt.Errorf("playback still failing")
+	d := s.daemon()
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatalf("a rolled back patch is a counted attempt, not a tick error: %v", err)
+	}
+	after, err := os.ReadFile(s.unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatalf("quadlet changed after rollback:\nbefore %s\nafter  %s", before, after)
+	}
+	session, _ := d.Store.Load()
+	if session.Phase != core.PhasePatchLLM || session.Attempts != 1 {
+		t.Fatalf("a rollback must keep the phase with the attempt counted: %+v", session)
+	}
+}
