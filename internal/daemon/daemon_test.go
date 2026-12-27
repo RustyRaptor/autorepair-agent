@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -220,6 +221,64 @@ func TestSearchWithNoHitsCountsTheAttemptWithoutNotifying(t *testing.T) {
 	}
 	session, _ := d.Store.Load()
 	if session.Attempts != 1 {
+		t.Fatalf("session %+v", session)
+	}
+}
+
+type fakeApplier struct {
+	err    error
+	called int
+	number int
+}
+
+func (f *fakeApplier) Apply(_ context.Context, _ string, number int) error {
+	f.called++
+	f.number = number
+	return f.err
+}
+
+func searchReady(t *testing.T, ap *fakeApplier) (*Daemon, *fakeAdapter) {
+	t.Helper()
+	a := &fakeAdapter{failures: []ports.Failure{{Class: ports.ClassChallenge, Text: "Error solving n challenge request"}}}
+	d := newDaemon(t, a)
+	d.Finder = &fakeFinder{hits: []upstream.Matched{{Candidate: upstream.Candidate{Number: 80, Title: "fix", IsPR: true}, Score: 0.9}}}
+	d.Candidates = ap
+	if err := d.Store.Save(core.Session{Version: core.SessionVersion, Phase: core.PhaseSearchDeterministic, Incident: "inc"}); err != nil {
+		t.Fatal(err)
+	}
+	return d, a
+}
+
+func TestMatchedCandidateIsAppliedAndPromoted(t *testing.T) {
+	ap := &fakeApplier{}
+	d, a := searchReady(t, ap)
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ap.called != 1 || ap.number != 80 {
+		t.Fatalf("applier calls %d number %d", ap.called, ap.number)
+	}
+	session, _ := d.Store.Load()
+	if session.Phase != core.PhaseDetect || session.Incident != "" {
+		t.Fatalf("a promoted candidate must reset the loop: %+v", session)
+	}
+	outcomes := []string{}
+	for _, e := range a.events {
+		outcomes = append(outcomes, e.Outcome)
+	}
+	if len(outcomes) < 2 || outcomes[0] != "matched" || outcomes[1] != "promoted" {
+		t.Fatalf("events %v", outcomes)
+	}
+}
+
+func TestRejectedCandidateKeepsThePhaseAndCountsTheAttempt(t *testing.T) {
+	ap := &fakeApplier{err: errors.New("regression: 05a4ffc0-main-n")}
+	d, _ := searchReady(t, ap)
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	session, _ := d.Store.Load()
+	if session.Phase != core.PhaseSearchDeterministic || session.Attempts != 1 || session.Incident == "" {
 		t.Fatalf("session %+v", session)
 	}
 }

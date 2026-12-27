@@ -32,6 +32,12 @@ type Finder interface {
 	Find(ctx context.Context, failure ports.Failure, repos []ports.Upstream, threshold float64) ([]upstream.Matched, error)
 }
 
+// CandidateApplier takes a matched upstream PR, tests it in a sandbox and makes
+// it live if it passes. Nil means candidates cannot be applied yet.
+type CandidateApplier interface {
+	Apply(ctx context.Context, incident string, number int) error
+}
+
 // Daemon owns one adapter and the loop around it.
 type Daemon struct {
 	Adapter ports.Adapter
@@ -43,6 +49,8 @@ type Daemon struct {
 	Finder Finder
 	// Threshold is the phase-2 match threshold (upstream.DefaultThreshold).
 	Threshold float64
+	// Candidates applies and tests a matched PR. Nil leaves phase 2 discovery-only.
+	Candidates CandidateApplier
 }
 
 // Run loops until the context ends.
@@ -166,7 +174,19 @@ func (d *Daemon) search(ctx context.Context, session core.Session, now time.Time
 	}); err != nil {
 		d.logf("notify: %v", err)
 	}
-	return true, d.failAttempt(ctx, session, now, fmt.Sprintf("candidate #%d found; patch testing not wired yet", top.Number))
+	if d.Candidates == nil {
+		return true, d.failAttempt(ctx, session, now, fmt.Sprintf("candidate #%d found; applying is not wired yet", top.Number))
+	}
+	if err := d.Candidates.Apply(ctx, session.Incident, top.Number); err != nil {
+		return true, d.failAttempt(ctx, session, now, fmt.Sprintf("candidate #%d rejected: %v", top.Number, err))
+	}
+	if err := d.notify(ctx, ports.Event{
+		Incident: session.Incident, Phase: "search-deterministic",
+		Outcome: "promoted", Detail: fmt.Sprintf("#%d", top.Number), At: now,
+	}); err != nil {
+		d.logf("notify: %v", err)
+	}
+	return true, d.step(ctx, session, core.Event{Kind: core.EvAttemptSucceeded, Incident: session.Incident}, now, "candidate", fmt.Sprintf("#%d promoted", top.Number))
 }
 
 // currentFailure reads the newest failure from the adapter.
