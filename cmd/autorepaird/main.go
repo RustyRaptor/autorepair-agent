@@ -15,6 +15,7 @@ import (
 	"github.com/RustyRaptor/autorepair-agent/adapters/dogebot"
 	"github.com/RustyRaptor/autorepair-agent/internal/core"
 	"github.com/RustyRaptor/autorepair-agent/internal/daemon"
+	"github.com/RustyRaptor/autorepair-agent/internal/llm"
 	"github.com/RustyRaptor/autorepair-agent/internal/store"
 	"github.com/RustyRaptor/autorepair-agent/internal/upstream"
 )
@@ -65,6 +66,8 @@ func run(args []string, out io.Writer) error {
 		Log:     out,
 		// Phase 2 reads GitHub; the token is optional and raises the rate limit.
 		Finder: github,
+		// Phase 3 asks the model to pick from the same candidate list.
+		Model: &llm.Selector{Client: llm.DefaultClient(os.Getenv("FREE_PI_API_KEY")), Source: github},
 		// Candidates are tested in the target workspace; promotion is not wired.
 		Candidates: &dogebot.Applier{
 			Diffs:   github,
