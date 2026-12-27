@@ -13,6 +13,7 @@ import (
 	"github.com/RustyRaptor/autorepair-agent/internal/core"
 	"github.com/RustyRaptor/autorepair-agent/internal/daemon"
 	"github.com/RustyRaptor/autorepair-agent/internal/llm"
+	"github.com/RustyRaptor/autorepair-agent/internal/ports"
 	"github.com/RustyRaptor/autorepair-agent/internal/promote"
 	"github.com/RustyRaptor/autorepair-agent/internal/store"
 	"github.com/RustyRaptor/autorepair-agent/internal/upstream"
@@ -53,6 +54,10 @@ func newSim(t *testing.T) *simTarget {
 func (s *simTarget) run(_ context.Context, name string, args ...string) ([]byte, error) {
 	line := name + " " + strings.Join(args, " ")
 	switch {
+	case strings.Contains(line, "music-failure.json"):
+		return []byte(`{"id":"e1","kind":"playback-error","video":"v1"}`), nil
+	case strings.Contains(line, "logs"):
+		return []byte("Error solving n challenge request using deno: TypeError: a.addOnDisposeCallback is not a function\n"), nil
 	case strings.Contains(line, "inspect"):
 		return []byte("true\n"), nil
 	case strings.Contains(line, "systemctl"):
@@ -236,4 +241,85 @@ func TestT1PatchBudgetExhaustionGivesUpCleanly(t *testing.T) {
 	if session.Phase != core.PhaseDetect || session.Incident != "" {
 		t.Fatalf("exhaustion must reset the loop: %+v", session)
 	}
+}
+
+// T1-7: a phase-2 match goes through the real applier, tester and builder.
+func TestT1Phase2CandidateUsesTheRealBuilder(t *testing.T) {
+	s := newSim(t)
+	q := &Quadlet{Path: s.unit, Unit: "u.service", Run: s.run}
+	q.CanaryFunc = func(context.Context) error { return nil }
+	builder := &CandidateBuilder{
+		Run: s.run, Workspace: s.workspace, SolverPath: "ejs/src/yt/solver/solvers.ts",
+		BaseImage: "localhost/cipher:base", Quadlet: q,
+		Journal: FileJournal{Path: filepath.Join(s.root, "promote.json")},
+	}
+	applier := &Applier{
+		Diffs:   &fixedDiffs{diff: "diff --git a/ejs/src/yt/solver/solvers.ts b/ejs/src/yt/solver/solvers.ts\n+fixed\n"},
+		Patcher: &PatchTester{Run: s.run, Workspace: s.workspace, TestCommand: []string{"bun", "test"}},
+		Surface: []string{"ejs/src/yt/solver/solvers.ts"},
+		Promote: func(ctx context.Context, _ string, _ int) error { return builder.Promote(ctx, "phase-2") },
+	}
+	d := s.daemon()
+	d.Finder = &fixedFinder{}
+	d.Candidates = applier
+	d.Model = nil // phase 2 must not need the model
+	if err := d.Store.Save(core.Session{Version: core.SessionVersion, Phase: core.PhaseSearchDeterministic, Incident: "inc"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	unit, _ := os.ReadFile(s.unit)
+	if !strings.Contains(string(unit), "autorepair-") {
+		t.Fatalf("phase-2 candidate not promoted: %s", unit)
+	}
+	session, _ := d.Store.Load()
+	if session.Phase != core.PhaseDetect || session.Incident != "" {
+		t.Fatalf("phase-2 success must reset the loop: %+v", session)
+	}
+}
+
+// T1-8: a restart re-reads the session and never re-spends a budget.
+func TestT1RestartDoesNotRespendBudget(t *testing.T) {
+	s := newSim(t)
+	s.canaryErr = errors.New("canary failed")
+	d := s.daemon()
+	clock := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+	d.Now = func() time.Time { return clock }
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := d.Store.Load()
+	if after.Attempts != 1 {
+		t.Fatalf("first attempt not counted: %+v", after)
+	}
+	// A fresh process loads the same store and must see the spent attempt.
+	fresh := &daemon.Daemon{
+		Adapter: New(Config{Bot: "bot"}, WithRunner(s.run)),
+		Store:   d.Store, Config: daemon.DefaultConfig(),
+		Patcher: d.Patcher, Now: func() time.Time { return clock },
+	}
+	reloaded, _ := fresh.Store.Load()
+	if reloaded.Attempts != after.Attempts || !reloaded.NextDue.Equal(after.NextDue) {
+		t.Fatalf("restart lost the budget: %+v vs %+v", reloaded, after)
+	}
+	// Phase 4 retries at once by design, so the next tick spends attempt 2 of the
+	// same budget rather than restarting the count.
+	if _, err := fresh.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := fresh.Store.Load()
+	if next.Attempts != after.Attempts+1 {
+		t.Fatalf("restart re-spent the budget: %+v", next)
+	}
+}
+
+type fixedDiffs struct{ diff string }
+
+func (f *fixedDiffs) Diff(context.Context, string, string, int) (string, error) { return f.diff, nil }
+
+type fixedFinder struct{}
+
+func (fixedFinder) Find(context.Context, ports.Failure, []ports.Upstream, float64) ([]upstream.Matched, error) {
+	return []upstream.Matched{{Candidate: upstream.Candidate{Number: 80, IsPR: true}, Score: 0.9}}, nil
 }
