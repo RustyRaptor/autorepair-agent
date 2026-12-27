@@ -38,13 +38,19 @@ func run(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	github := upstream.DefaultGitHub(os.Getenv("GITHUB_TOKEN"))
 	d := &daemon.Daemon{
 		Adapter: dogebot.New(cfg.Dogebot),
 		Store:   store.New(cfg.StateDir),
 		Config:  daemon.DefaultConfig(),
 		Log:     out,
 		// Phase 2 reads GitHub; the token is optional and raises the rate limit.
-		Finder: upstream.DefaultGitHub(os.Getenv("GITHUB_TOKEN")),
+		Finder: github,
+		// Candidates are tested in the target workspace; promotion is not wired.
+		Candidates: &dogebot.Applier{
+			Diffs:   github,
+			Patcher: &dogebot.PatchTester{Workspace: cfg.Dogebot.WorkspaceDir, TestCommand: cfg.Dogebot.TestCommand},
+		},
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
