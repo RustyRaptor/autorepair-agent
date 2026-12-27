@@ -1,6 +1,6 @@
 # autorepair-agent — implementation plan
 
-Status: **draft — gate 3** (2026-12-26). Implements `architecture.md`.
+Status: **gate 3 draft, awaiting owner approval** (2026-12-27). Implements `architecture.md`.
 
 ## A. Build versus off-the-shelf
 
@@ -25,17 +25,36 @@ image (pi SDK and the target's own test harness). No TypeScript domain logic.
 `go test -shuffle=on` → `go test -race` → coverage ≥ 70 %. Gate 1 and gate 2 are
 approved; this document is gate 3.
 
-## D. Work order
+## D. Work order (status 2026-12-27)
 
-| # | Step | Gate |
+| # | Step | Status |
 |---|---|---|
-| 1 | Scaffold from `go-template`: module, Makefile, lint config, pinned tools, AGENTS.md | done |
-| 2 | `internal/core`: `Step(Session, Event, now, Budgets)` + invariants + fake clock | after scaffold |
-| 3 | `internal/upstream`: normalisation, matcher, calibration command over a saved corpus | core done |
-| 4 | `internal/sandbox`: podman runner, brokered model and search sockets | matcher done |
-| 5 | `internal/store`: versioned session, audit log, retention, crash recovery | core done |
-| 6 | `adapters/dogebot`: probe, error reading (Lavalink log), remedies, updates, harness | sandbox done |
-| 7 | Cut the live Yveltal loop over to `autorepaird`; retire the per-minute timer | all above |
+| 1 | Scaffold from `go-template` | done |
+| 2 | `internal/core`: `Step(Session, Event, now, Budgets)`, budgets, invariants | done |
+| 3 | `internal/upstream`: normalisation, matcher, calibration (`docs/calibration.md`) | done |
+| 4 | `internal/broker` + `internal/llm`: brokered tools, phase-3 tools, phase-4 iterate loop | done |
+| 5 | `internal/sandbox` + `internal/search`: isolation contract, brokered web search | done |
+| 6 | `internal/promote`: journal, canary, rollback, production-error feedback | done |
+| 7 | `adapters/dogebot`: classification and every `ports.Adapter` method | done (unit tests with fakes) |
+| 8 | `internal/store`: versioned session, audit log, retention, crash recovery | **not built** |
+| 9 | Wire `cmd/autorepaird`: load config, build the adapter, run the local scheduler loop | **not built** |
+| 10 | Integration test on Yveltal: real podman sandbox + brokered model + web search | **not built** |
+| 11 | Cut over from `dogebot-music-repair.timer` (see §F) | awaits gate 3 |
+
+## F. Cutover plan (gate 3)
+
+1. Build and install `autorepaird` on Yveltal beside the existing unit; it does
+   not touch the timer yet.
+2. Write `~/.config/autorepair/agent.toml`: adapter `dogebot-music`, containers,
+   `HealthDir`, `WorkspaceDir`, `TestCommand`, `WebhookURL`, the model and
+   search command settings. No secret in the file: the FreePi key stays in
+   `~/.config/dogebot/freepi.env`, read by the daemon's unit.
+3. Run one full cycle in dry-run (probe only) and compare its verdict with the
+   current unit's `agent-check`.
+4. Stop `dogebot-music-repair.timer`, enable `autorepaird.service`
+   (`Type=simple`, `Restart=always`), confirm the first detect cycle at 2 h.
+5. Keep the old unit file for one week as a rollback; its state file is left
+   untouched so re-enabling it is a single `systemctl --user enable --now`.
 
 ## E. Test strategy
 
