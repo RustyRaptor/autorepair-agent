@@ -212,11 +212,14 @@ func attemptFailed(s Session, _ Event, now time.Time, b Budgets) (Session, Actio
 		next := NextPhase(s.Phase)
 		s.Attempts = 0
 		if next == PhaseDetect {
-			// Phase 4 spent its production patches: stop, tell a human, reset.
+			// Phase 4 spent its production patches: stop, tell a human, and close
+			// the incident so the loop starts clean from phase 0.
+			incident := s.Incident
 			s.Phase = PhaseDetect
+			s.Incident = ""
 			s.NextDue = now.Add(b.DetectEvery)
 			return s, Action{
-				Kind: ActNotify, Phase: PhaseDetect, Incident: s.Incident,
+				Kind: ActNotify, Phase: PhaseDetect, Incident: incident,
 				Detail: "autorepair gave up after " + itoa(b.Attempts(PhasePatchLLM)) + " production patches",
 			}, nil
 		}
