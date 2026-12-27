@@ -2,6 +2,7 @@ package dogebot
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -149,5 +150,28 @@ func TestFailuresReturnsNothingWithoutAEvent(t *testing.T) {
 	list, err := adapter(run).Failures(context.Background(), time.Now().Add(-time.Hour))
 	if err != nil || len(list) != 0 {
 		t.Fatalf("expected no failures, got %v err %v", list, err)
+	}
+}
+
+func TestWaitReadyAcceptsARunningContainer(t *testing.T) {
+	out := func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "podman" && strings.Contains(strings.Join(args, " "), "inspect") {
+			return []byte("true\n"), nil
+		}
+		return nil, errors.New("unexpected command")
+	}
+	if err := adapter(out).WaitReady(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWaitReadyGivesUpWhenTheContainerStaysDown(t *testing.T) {
+	run := func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte("false\n"), nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if err := adapter(run).WaitReady(ctx); err == nil {
+		t.Fatal("a down container passed the readiness check")
 	}
 }

@@ -4,6 +4,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/RustyRaptor/autorepair-agent/internal/core"
 	"github.com/RustyRaptor/autorepair-agent/internal/ports"
 	"github.com/RustyRaptor/autorepair-agent/internal/store"
+	"github.com/RustyRaptor/autorepair-agent/internal/upstream"
 )
 
 // Config is the loop's timing.
@@ -25,6 +27,11 @@ func DefaultConfig() Config {
 	return Config{Budgets: core.DefaultBudgets(), PollInterval: 30 * time.Second, AuditKeep: 500}
 }
 
+// Finder matches a failure against upstream issues and PRs (phase 2).
+type Finder interface {
+	Find(ctx context.Context, failure ports.Failure, repos []ports.Upstream, threshold float64) ([]upstream.Matched, error)
+}
+
 // Daemon owns one adapter and the loop around it.
 type Daemon struct {
 	Adapter ports.Adapter
@@ -32,6 +39,10 @@ type Daemon struct {
 	Config  Config
 	Now     func() time.Time
 	Log     io.Writer
+	// Finder drives phase 2. Nil means phase 2 is not wired yet.
+	Finder Finder
+	// Threshold is the phase-2 match threshold (upstream.DefaultThreshold).
+	Threshold float64
 }
 
 // Run loops until the context ends.
@@ -63,7 +74,12 @@ func (d *Daemon) Tick(ctx context.Context) (bool, error) {
 		return d.detect(ctx, session, now)
 	case core.PhaseRecover:
 		return d.recover(ctx, session, now)
-	case core.PhaseSearchDeterministic, core.PhaseSearchLLM, core.PhasePatchLLM:
+	case core.PhaseSearchDeterministic:
+		if d.Finder == nil {
+			return d.notWired(ctx, session, now)
+		}
+		return d.search(ctx, session, now)
+	case core.PhaseSearchLLM, core.PhasePatchLLM:
 		return d.notWired(ctx, session, now)
 	default:
 		return d.notWired(ctx, session, now)
@@ -105,6 +121,13 @@ func (d *Daemon) recover(ctx context.Context, session core.Session, now time.Tim
 	if err := d.Adapter.Apply(ctx, remedy); err != nil {
 		return true, d.failAttempt(ctx, session, now, "remedy "+remedy.Name+" failed: "+err.Error())
 	}
+	// A restart needs time: probing immediately races the container and burns
+	// an attempt on a transient error.
+	if waiter, ok := d.Adapter.(ports.Waiter); ok {
+		if err := waiter.WaitReady(ctx); err != nil {
+			return true, d.failAttempt(ctx, session, now, "target not ready after "+remedy.Name+": "+err.Error())
+		}
+	}
 	health, err := d.Adapter.Probe(ctx)
 	if err != nil {
 		return true, d.failAttempt(ctx, session, now, "probe after "+remedy.Name+": "+err.Error())
@@ -119,6 +142,50 @@ func (d *Daemon) recover(ctx context.Context, session core.Session, now time.Tim
 		return true, d.step(ctx, session, core.Event{Kind: core.EvAttemptSucceeded, Incident: session.Incident}, now, remedy.Name, "recovered")
 	}
 	return true, d.failAttempt(ctx, session, now, remedy.Name+" did not restore health")
+}
+
+// search runs the deterministic upstream match (phase 2). A hit is reported to
+// the channel; applying it is the candidate-test step that is not wired yet, so
+// the attempt still counts as failed and the phase keeps its budget honest.
+func (d *Daemon) search(ctx context.Context, session core.Session, now time.Time) (bool, error) {
+	failure, err := d.currentFailure(ctx)
+	if err != nil {
+		return true, d.failAttempt(ctx, session, now, "read failure: "+err.Error())
+	}
+	hits, err := d.Finder.Find(ctx, failure, d.Adapter.Upstreams(), d.threshold())
+	if err != nil {
+		return true, d.failAttempt(ctx, session, now, "upstream search: "+err.Error())
+	}
+	if len(hits) == 0 {
+		return true, d.failAttempt(ctx, session, now, "no matching upstream issue or PR")
+	}
+	top := hits[0]
+	if err := d.notify(ctx, ports.Event{
+		Incident: session.Incident, Phase: "search-deterministic", Outcome: "matched",
+		Detail: fmt.Sprintf("#%d score %.2f: %s", top.Number, top.Score, top.Title), At: now,
+	}); err != nil {
+		d.logf("notify: %v", err)
+	}
+	return true, d.failAttempt(ctx, session, now, fmt.Sprintf("candidate #%d found; patch testing not wired yet", top.Number))
+}
+
+// currentFailure reads the newest failure from the adapter.
+func (d *Daemon) currentFailure(ctx context.Context) (ports.Failure, error) {
+	list, err := d.Adapter.Failures(ctx, time.Now().AddDate(0, 0, -1))
+	if err != nil {
+		return ports.Failure{}, fmt.Errorf("read failures: %w", err)
+	}
+	if len(list) == 0 {
+		return ports.Failure{}, errors.New("no failure recorded")
+	}
+	return list[0], nil
+}
+
+func (d *Daemon) threshold() float64 {
+	if d.Threshold > 0 {
+		return d.Threshold
+	}
+	return upstream.DefaultThreshold
 }
 
 // notWired records a failure for a phase whose action is not implemented yet, so

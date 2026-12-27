@@ -14,6 +14,7 @@ import (
 	"github.com/RustyRaptor/autorepair-agent/internal/core"
 	"github.com/RustyRaptor/autorepair-agent/internal/daemon"
 	"github.com/RustyRaptor/autorepair-agent/internal/store"
+	"github.com/RustyRaptor/autorepair-agent/internal/upstream"
 )
 
 func main() {
@@ -42,6 +43,8 @@ func run(args []string, out io.Writer) error {
 		Store:   store.New(cfg.StateDir),
 		Config:  daemon.DefaultConfig(),
 		Log:     out,
+		// Phase 2 reads GitHub; the token is optional and raises the rate limit.
+		Finder: upstream.DefaultGitHub(os.Getenv("GITHUB_TOKEN")),
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

@@ -274,3 +274,23 @@ func (a *Adapter) awaitVerdict(ctx context.Context, id string) (string, error) {
 	}
 	return "", errors.New("probe verdict timeout")
 }
+
+// WaitReady blocks until the bot container is running again, up to a bounded
+// number of tries. Probing before this races the restart.
+func (a *Adapter) WaitReady(ctx context.Context) error {
+	for i := 0; i < readyTries; i++ {
+		out, err := a.run(ctx, "podman", "inspect", "--format", "{{.State.Running}}", a.cfg.Bot)
+		if err == nil && strings.TrimSpace(string(out)) == "true" {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for the bot: %w", ctx.Err())
+		case <-time.After(time.Second):
+		}
+	}
+	return fmt.Errorf("bot container not running after %d checks", readyTries)
+}
+
+// readyTries bounds the readiness wait: a container restart takes seconds.
+const readyTries = 30

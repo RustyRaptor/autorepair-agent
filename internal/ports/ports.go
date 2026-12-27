@@ -78,6 +78,12 @@ type Event struct {
 	At       time.Time
 }
 
+// Waiter is implemented by adapters whose remedies need a moment to settle
+// (a container restart). The loop waits for readiness before re-probing.
+type Waiter interface {
+	WaitReady(ctx context.Context) error
+}
+
 // Adapter is the whole contract between the framework and one target.
 type Adapter interface {
 	// Name identifies the adapter in logs and state.

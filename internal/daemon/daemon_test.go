@@ -10,6 +10,7 @@ import (
 	"github.com/RustyRaptor/autorepair-agent/internal/core"
 	"github.com/RustyRaptor/autorepair-agent/internal/ports"
 	"github.com/RustyRaptor/autorepair-agent/internal/store"
+	"github.com/RustyRaptor/autorepair-agent/internal/upstream"
 )
 
 type fakeAdapter struct {
@@ -20,6 +21,7 @@ type fakeAdapter struct {
 	probeErr  error
 	applyErr  error
 	probeCall int
+	failures  []ports.Failure
 }
 
 func (f *fakeAdapter) Name() string { return "fake" }
@@ -34,7 +36,9 @@ func (f *fakeAdapter) Probe(context.Context) (ports.Health, error) {
 	return ports.Health{OK: false, Failure: &ports.Failure{Class: ports.ClassClient, Signature: "allclientsfailedexception"}}, nil
 }
 
-func (f *fakeAdapter) Failures(context.Context, time.Time) ([]ports.Failure, error) { return nil, nil }
+func (f *fakeAdapter) Failures(context.Context, time.Time) ([]ports.Failure, error) {
+	return f.failures, nil
+}
 
 func (f *fakeAdapter) Remedies() []ports.Remedy { return f.remedies }
 
@@ -167,5 +171,55 @@ func TestProbeErrorIsReportedNotSwallowed(t *testing.T) {
 	d := newDaemon(t, a)
 	if _, err := d.Tick(context.Background()); err == nil {
 		t.Fatal("probe error swallowed")
+	}
+}
+
+type fakeFinder struct {
+	hits  []upstream.Matched
+	err   error
+	calls int
+}
+
+func (f *fakeFinder) Find(context.Context, ports.Failure, []ports.Upstream, float64) ([]upstream.Matched, error) {
+	f.calls++
+	return f.hits, f.err
+}
+
+func TestSearchNotifiesAHitAndCountsTheAttempt(t *testing.T) {
+	a := &fakeAdapter{}
+	a.failures = []ports.Failure{{Class: ports.ClassChallenge, Text: "Error solving n challenge request"}}
+	d := newDaemon(t, a)
+	d.Finder = &fakeFinder{hits: []upstream.Matched{{Candidate: upstream.Candidate{Number: 79, Title: "addOnDisposeCallback"}, Score: 0.81}}}
+	if err := d.Store.Save(core.Session{Version: core.SessionVersion, Phase: core.PhaseSearchDeterministic, Incident: "inc"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.events) != 1 || a.events[0].Outcome != "matched" || !strings.Contains(a.events[0].Detail, "#79") {
+		t.Fatalf("events %+v", a.events)
+	}
+	session, _ := d.Store.Load()
+	if session.Attempts != 1 {
+		t.Fatalf("session %+v", session)
+	}
+}
+
+func TestSearchWithNoHitsCountsTheAttemptWithoutNotifying(t *testing.T) {
+	a := &fakeAdapter{failures: []ports.Failure{{Class: ports.ClassChallenge, Text: "x"}}}
+	d := newDaemon(t, a)
+	d.Finder = &fakeFinder{}
+	if err := d.Store.Save(core.Session{Version: core.SessionVersion, Phase: core.PhaseSearchDeterministic, Incident: "inc"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.events) != 0 {
+		t.Fatalf("no hit must not notify: %+v", a.events)
+	}
+	session, _ := d.Store.Load()
+	if session.Attempts != 1 {
+		t.Fatalf("session %+v", session)
 	}
 }
