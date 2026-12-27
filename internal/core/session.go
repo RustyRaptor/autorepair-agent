@@ -108,6 +108,7 @@ type Session struct {
 	Attempts            int       `json:"attempts"`
 	NextDue             time.Time `json:"next_due"`
 	Incident            string    `json:"incident,omitempty"`
+	Status              string    `json:"status,omitempty"`
 	ConsecutiveFailures int       `json:"consecutive_failures,omitempty"`
 }
 
