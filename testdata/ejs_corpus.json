@@ -1,0 +1,515 @@
+{
+ "source": "yt-dlp/ejs issues and PRs, fetched 2026-12-26",
+ "candidates": [
+  {
+   "number": 79,
+   "title": "Player 05a4ffc0: TypeError a.addOnDisposeCallback is not a function (preprocessing drops g.z inheritance call)",
+   "body": "### Description\n\nPlayer `05a4ffc0` fails in the solver with `TypeError: a.addOnDisposeCallback is not a function`, so the n challenge isn't solved. yt-dlp then returns only storyboard images and downloads fail with `Requested format is not available`.\n\nYouTube serves this player only to some accounts. With the cookies of one account, yt-dlp gets player `7f755914` and everything works. With another account's cookies it gets `05a4ffc0` and fails. I got the same result from different hosts and IPs, so the player depends on the account/cookie, not on the machine.\n\n### Reproduction\n\n```\nyt-dlp --cookies <cookies of an affected account> -F https://www.youtube.com/watch?v=FHqLRAeKuFU\n```\n\n```\n[youtube] FHqLRAeKuFU: Downloading player 05a4ffc0-main\nWARNING: [youtube] [jsc] Error solving n challenge request using \"deno\" provider: Error running deno process (returncode: 1): error: Uncaught (in promise) TypeError: a.addOnDisposeCallback is not a function\n  input = NChallengeInput(player_url='https://www.youtube.com/s/player/05a4ffc0/player_ias.vflset/en_US/base.js', challenges=['zyfc6LXJJ_Fc8A16e', 'urAtKdZDQ_49CNnoM', 'HgPp0e5U6Rhfmwvzc', 'LD4maAcReoA27O7na', '4MS9KDoJmHvul0hup'])\nWARNING: [youtube] FHqLRAeKuFU: n challenge solving failed: Some formats may be missing. ...\nWARNING: Only images are available for download. use --list-formats to see them\n```\n\n`node` fails the same way (`a.addOnDisposeCallback(g.tb(g.wk, b));` / `TypeError: a.addOnDisposeCallback is not a function`). The same happens with yt-dlp 2026.10.26, yt-dlp nightly 2026.11.22.232654dev, yt-dlp-ejs 0.8.0 and with `--remote-components ejs:github`, so it is not a runtime or version problem.\n\n### Cause\n\n`modifyPlayer()` in `src/yt/solver/solvers.ts` drops every top-level `ExpressionStatement` that isn't an assignment or a literal. This also removes the player's top-level inheritance calls, `g.z(Sub, Base)`. That is harmless unless a kept top-level statement instantiates one of those classes.\n\nPlayer `05a4ffc0` has such a statement:\n\n- base.js:10604: `g.z(YD,g.Q)` is dropped (a call expression statement)\n- base.js:10607: `var Rxb=new YD, ...` is kept (a variable declaration), and runs at top level\n- base.js:2925: `YD=function(){g.Q.call(this);this.j=new g.Vr;g.X(this,this.j)}`\n- base.js:791: `g.X=function(a,b){a.addOnDisposeCallback(g.tb(g.wk,b))}`\n\nSo `new YD` runs while `YD` has not inherited from `g.Q`. `g.Q.prototype.addOnDisposeCallback` is defined at base.js:9498 and kept, but `YD` never receives it, so the constructor throws.\n\nPlayer `7f755914` is affected by the same filter (862 `g.z(...)` calls dropped, `g.z(YD, OC)` among them) but has no kept top-level `new` of such a class, so it works. I counted statements with the repo's parser (meriyah/astring): 1087 of 15,340 top-level statements are dropped for `05a4ffc0`, 869 of them `g.z(...)` calls.\n\n### Possible fix\n\nAlso keep top-level `g.z(...)`-style inheritance calls in the filter. I tested this narrow change (a `CallExpression` whose",
+   "is_pr": false
+  },
+  {
+   "number": 76,
+   "title": "EJS synthetic globalThis.location causes real navigation in WKWebView JavaScript runtime",
+   "body": "## Background\n\nI am using `yt-dlp` on iOS in a-Shell, with `yt-dlp-ejs 0.8.0` and the `yt-dlp-apple-webkit-jsi 0.1.1` plugin.\n\nThe relevant execution path is:\n\n```text\nyt-dlp\n  \u2192 requires YouTube JS challenge solving\n  \u2192 yt-dlp-ejs supplies the EJS solver JavaScript\n  \u2192 apple-webkit-jsi is selected as the JavaScript runtime\n  \u2192 apple-webkit-jsi creates a WKWebView\n  \u2192 EJS JavaScript is executed inside that WKWebView\n```\n\nThis generally works: the EJS challenge completes and yt-dlp continues the download successfully.\n\nHowever, when the challenge solver is invoked, iOS can unexpectedly foreground the installed YouTube app, which then displays **\"This video is unavailable\"**.\n\nI initially investigated this as an `apple-webkit-jsi` issue, but tracing the exact JavaScript being executed led to the EJS environment setup.\n\n## Problem\n\nThe EJS solver setup contains:\n\n```js\nif (typeof URL === \"undefined\") {\n    globalThis.location = {\n        ...\n        href: \"https://www.youtube.com/watch?v=yt-dlp-wins\",\n        ...\n    };\n} else {\n    globalThis.location =\n        new URL(\"https://www.youtube.com/watch?v=yt-dlp-wins\");\n}\n```\n\nI understand the apparent purpose: provide YouTube's JavaScript with a synthetic browser-like `location` representing a YouTube watch page.\n\nThe issue is that `apple-webkit-jsi` uses a **real WKWebView** as the JS runtime.\n\nIn WKWebView:\n\n```js\nglobalThis === window\n```\n\nand `globalThis.location` is therefore the real browser `window.location`.\n\nSince `URL` also exists, EJS executes:\n\n```js\nglobalThis.location =\n    new URL(\"https://www.youtube.com/watch?v=yt-dlp-wins\");\n```\n\nRather than merely creating synthetic environment data, this causes the WKWebView to navigate to that URL.\n\nOn iOS, that YouTube URL is then handled in a way consistent with YouTube Universal Link handling: the installed YouTube app is foregrounded and attempts to open video ID `yt-dlp-wins`, resulting in **\"This video is unavailable\"**.\n\n## Deterministic reproduction\n\nTo remove yt-dlp extraction, YouTube challenge selection, and downloading from the equation, I built a small test harness using the same `WKJSE_Factory` / `WKJSE_Webview` implementation from `apple-webkit-jsi`.\n\nI ran four controlled tests in otherwise identical fresh WKWebViews.\n\n### 1. Harmless JavaScript\n\n```js\nglobalThis.__webkit_jsi_harness = \"ok\";\n```\n\nResult: **no app switch**\n\n### 2. Construct the EJS synthetic URL only\n\n```js\nnew URL(\"https://www.youtube.com/watch?v=yt-dlp-wins\");\n```\n\nResult: **no app switch**\n\n### 3. Assign a non-YouTube URL to location\n\n```js\nglobalThis.location = new URL(\"https://example.com/\");\n```\n\nResult: **no app switch**\n\n### 4. Assign the EJS synthetic YouTube URL to location\n\n```js\nglobalThis.location =\n    new URL(\"https://www.youtube.com/watch?v=yt-dlp-wins\");\n```\n\nResult: **the YouTube app is immediately foregrounded and displays \"This video is unavailable\"**\n\nThis reproduces the original yt-dlp symptom without running yt-dlp, without downloading a video",
+   "is_pr": false
+  },
+  {
+   "number": 75,
+   "title": "Tried Python installer and it didn't work",
+   "body": "Not working. Please use a installer or drag and drop files, please.",
+   "is_pr": false
+  },
+  {
+   "number": 74,
+   "title": "pythonmonkey support",
+   "body": "pythonmonkey is a JS runtime that is written in Python. It would be nice to support it as it would solve one of the problems with the current runtimes `ejs` supports, which is them not being as cross-platform as Python.",
+   "is_pr": false
+  },
+  {
+   "number": 72,
+   "title": "yt-dlp-ejs is not included in the default dependency group",
+   "body": "I installed `yt-dlp` from Fedoras package manager and followed the Wiki instructions for the `yt-dlp-ejs` package. Fedora installs the default dependency group with it, which is the recommendation from the Wiki. However, ejs was not installled with it. The fedora package does not list it in the installed dependencies. Then, I run `pip install -U \"yt-dlp[default]\"` and I got the following output - also indicating that everything in the default dependency group was already included by the Fedora package installation.\n\nIt seems therefore that `yt-dlp-ejs` is not actually included in the `default` dependency group, while the [Wiki suggests](https://github.com/yt-dlp/yt-dlp/wiki/EJS#option-1-install-the-yt-dlp-ejs-python-package) that it is and it recommends installing it via said dependency group?\n\nNot sure if this for here, or for the main `yt-dlp` repo.\n \n```\nRequirement already satisfied: yt-dlp[default] in /usr/lib/python3.14/site-packages (2026.6.9)\nRequirement already satisfied: brotli in /usr/lib64/python3.14/site-packages (from yt-dlp[default]) (1.2.0)\nRequirement already satisfied: certifi in /usr/lib/python3.14/site-packages (from yt-dlp[default]) (2026.1.4)\nRequirement already satisfied: mutagen in /usr/lib/python3.14/site-packages (from yt-dlp[default]) (1.47.0)\nRequirement already satisfied: pycryptodomex in /usr/lib64/python3.14/site-packages (from yt-dlp[default]) (3.23.0)\nRequirement already satisfied: requests<3,>=2.32.2 in /usr/lib/python3.14/site-packages (from yt-dlp[default]) (2.33.1)\nRequirement already satisfied: urllib3<3,>=2.0.2 in /usr/lib/python3.14/site-packages (from yt-dlp[default]) (2.7.0)\nRequirement already satisfied: websockets>=13.0 in /usr/lib64/python3.14/site-packages (from yt-dlp[default]) (15.0.1)\nRequirement already satisfied: charset_normalizer<4,>=2 in /usr/lib/python3.14/site-packages (from requests<3,>=2.32.2->yt-dlp[default]) (3.4.4)\nRequirement already satisfied: idna<4,>=2.5 in /usr/lib/python3.14/site-packages (from requests<3,>=2.32.2->yt-dlp[default]) (3.11)\n```",
+   "is_pr": false
+  },
+  {
+   "number": 66,
+   "title": "[Announcement] Raising the minimum supported version of Deno to v2.3.0",
+   "body": "Deno is an [`ejs`](https://github.com/yt-dlp/ejs)-compatible JavaScript runtime.\n\nAs of the next yt-dlp and/or ejs release, the minimum supported version of Deno will be raised from `v2.0.0` to `v2.3.0`.\n\nThis is being done for security reasons: Deno v2.3.0 introduced a new lockfile format that is incompatible with earlier versions. The lockfile is not used at runtime, but it is necessary to safely build the package (e.g. if the user installs `ejs` from source or builds their own wheel). Cooldown support, which is crucial to avoiding npm supply chain attacks, was not introduced until Deno v2.6.0. So we are unable to generate a lockfile that is both protected by cooldown enforcement *and* compatible with Deno versions earlier than v2.3.0. The clear solution is to raise the support floor for Deno.\n\n---\n\nSee [the EJS wiki article](https://github.com/yt-dlp/yt-dlp/wiki/EJS) for more information about supported JavaScript runtimes, but note that it has not yet been updated to reflect the changes announced in this post.",
+   "is_pr": false
+  },
+  {
+   "number": 65,
+   "title": "[Announcement] Bun support is now limited and deprecated",
+   "body": "Due to foreseeable compatibility and security issues, yt-dlp's support for Bun as an [`ejs`](https://github.com/yt-dlp/ejs)-compatible JavaScript runtime is being both limited and deprecated.\n\nAs of the next yt-dlp and/or ejs release, only Bun versions `1.2.11` through `1.3.14` will be supported. The rationale for this change is twofold:\n\n1. The minimum required version is being raised from `1.0.31` to `1.2.11` because building the `ejs` package with a version earlier than `1.2.0` results in the ejs lockfile being ignored, which is a significant security concern for users when considering all of the recent npm supply chain attacks. Additionally, the support floor is being bumped to `1.2.11` instead of `1.2.0` because the `ejs` test suite cannot be run with versions of Bun earlier than `1.2.11`.\n\n2. Bun was recently rewritten in Rust using Claude, and its development seems to have taken a turn towards being fully vibe-coded. This is alarming and disappointing for a number of reasons, and frankly it seems like a future headache that we'd prefer to avoid. We are adding a support ceiling of version `1.3.14`, as that is the last release built from the original zig codebase.\n\nBun support will also be deprecated. This means that while yt-dlp will continue to support this narrower range of Bun versions for as long as they're able to meet the needs of yt-dlp and ejs, we reserve the right to completely drop support for Bun should it at any point become too burdensome to maintain.\n\n---\n\nSee [the EJS wiki article](https://github.com/yt-dlp/yt-dlp/wiki/EJS) for more information about supported JavaScript runtimes, but note that it has not yet been updated to reflect the changes announced in this post.",
+   "is_pr": false
+  },
+  {
+   "number": 64,
+   "title": "[Announcement] `ejs` is dropping support for Node v20 and v21",
+   "body": "Node (aka Node.js) is an [`ejs`](https://github.com/yt-dlp/ejs)-compatible JavaScript runtime.\n\nNode v20 reached its end-of-life (EOL) at the end of April 2026. Node v21, which is not a long-term support (LTS) version of Node, reached its end-of-life well before that. \n\nAs of the next yt-dlp and/or ejs release, the minimum supported version of Node will be raised to v22.\n\nGoing forward, yt-dlp/ejs intends to *mostly* align with the Node.js support lifecycle, with a notable exception: yt-dlp/ejs will continue to support the non-LTS (odd-numbered) major versions that are above our support floor for as long as they work.\n\n---\n\nSee [the EJS wiki article](https://github.com/yt-dlp/yt-dlp/wiki/EJS) for more information about supported JavaScript runtimes, but note that it has not yet been updated to reflect the changes announced in this post.",
+   "is_pr": false
+  },
+  {
+   "number": 52,
+   "title": "Consider supporting mujs and duktape as a backends",
+   "body": "These are minimal javascript runtimes similar to quickjs:\n\n* https://mujs.com ([git repo](https://codeberg.org/ccxvii/mujs))\n* https://duktape.org ([git repo](https://github.com/svaarala/duktape))",
+   "is_pr": false
+  },
+  {
+   "number": 51,
+   "title": "Recent players failing on all variants",
+   "body": "All variants of `ecc3e9a7` are failing sig and n challenge solving.\n\nhttps://github.com/yt-dlp/yt-dlp/issues/16118\n\nhttps://www.youtube.com/s/player/ecc3e9a7/player_ias.vflset/en_US/base.js\nhttps://www.youtube.com/s/player/ecc3e9a7/tv-player-ias.vflset/tv-player-ias.js",
+   "is_pr": false
+  },
+  {
+   "number": 50,
+   "title": "Help installing this",
+   "body": "Could someone please give me a little assist in how this gets installed? I downloaded deno.exe and put in the same folder as yt-dlp.exe and the MPC-BE player seems to recognize the JS Runtime but nothing plays and yt-dlp.exe crashes. \n\nWhat gets downloaded in assets and where do you put it? Seems that would go in the same folder as yt-dlp.exe as well, maybe that would work better. \n\nEdit: should note that most videos do play on youtube using yt-dlp.exe it's just the later ones, 5 years old or more all crashing and giving an error that they need JS Runtime.  ",
+   "is_pr": false
+  },
+  {
+   "number": 42,
+   "title": "Consider supporting esbuild",
+   "body": "I hope that we could build the project with alternative bundler `esbuild` (and also providing an offline build option)\n\nRationale:\n\nIt is somehow painful to build these js files for some distros (ie Fedora) requiring completely offline and not allowing to use prebuilt js files. \n\nThe pain point is that some distros don't have `rollup` and so these distros need to package `rollup` first and all its dependencies and required plugins which is quite a lot of work.\n\nAt the meanwhile [`esbuild`](https://repology.org/project/esbuild/versions) was supported more widely than [`rollup`](https://repology.org/project/node%3Arollup/versions). (and maybe was supported on more architectures) \n                                                                                                                                                            \nSome distros must patch rollup to use rollup-wasm  to support run on more architectures: \n\nfor example:\n\nhttps://github.com/void-linux/void-packages/blob/master/srcpkgs/python3-yt-dlp-ejs/patches/rollup.patch\nhttps://gitlab.alpinelinux.org/alpine/aports/-/blob/master/community/yt-dlp-ejs/rollup-wasm.patch\n\n-------------------------\n\nI've made a patch for 0.3.1 to build with esbuild and offline dependencies (astring, meriyah) , hope it would help for you. \nhttps://github.com/jackyzy823/copr/blob/master/python-yt-dlp-ejs/hatch_with_esbuild.patch\n",
+   "is_pr": false
+  },
+  {
+   "number": 37,
+   "title": "v0.3.2 doesn't build with deno",
+   "body": "Hello, this is a homebrew maintainer and we get some error in our CI during build `yt-dlp`.\n\n```\n  Running command Preparing metadata (pyproject.toml)\n  Download https://registry.npmjs.org/pnpm\n  Download https://registry.npmjs.org/pnpm/-/pnpm-10.24.0.tgz\n  Lockfile is up to date, resolution step is skipped\n  Progress: resolved 1, reused 0, downloaded 0, added 0\n  Packages: +189\n  ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++\n\n     \u256d\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e\n     \u2502                                          \u2502\n     \u2502   Update available! 10.24.0 \u2192 10.25.0.   \u2502\n     \u2502   Changelog: https://pnpm.io/v/10.25.0   \u2502\n     \u2502     To update, run: pnpm add -g pnpm     \u2502\n     \u2502                                          \u2502\n     \u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f\n\n  Progress: resolved 189, reused 0, downloaded 113, added 105\n  Progress: resolved 189, reused 0, downloaded 189, added 188\n  Progress: resolved 189, reused 0, downloaded 189, added 189, done\n\n  dependencies:\n  + astring 1.9.0\n  + meriyah 6.1.4\n\n  devDependencies:\n  + @eslint/js 9.38.0\n  + @rollup/plugin-node-resolve 16.0.3\n  + @rollup/plugin-sucrase 5.0.2\n  + @rollup/plugin-terser 0.4.4\n  + @types/bun 1.3.0\n  + @types/deno 2.5.0\n  + @types/node 24.8.1\n  + eslint 9.38.0\n  + globals 16.4.0\n  + prettier 3.6.2\n  + rollup 4.52.5\n  + rollup-plugin-license 3.6.0\n  + typescript-eslint 8.46.2\n\n\n  > ejs@ bundle /private/tmp/yt-dlp--yt-dlp-ejs-20251209-29699-j3wvvm/yt_dlp_ejs-0.3.2\n  > rollup -c\n\n  /private/tmp/yt-dlp--yt-dlp-ejs-20251209-29699-j3wvvm/yt_dlp_ejs-0.3.2/node_modules/.bin/rollup: line 20: exec: node: not found\n  \u2009ELIFECYCLE\u2009 Command failed.\n  Building with deno...\n  Traceback (most recent call last):\n    File \"/opt/homebrew/Cellar/python@3.14/3.14.2/lib/python3.14/site-packages/pip/_vendor/pyproject_hooks/_in_process/_in_process.py\", line 389, in <module>\n      main()\n      ~~~~^^\n    File \"/opt/homebrew/Cellar/python@3.14/3.14.2/lib/python3.14/site-packages/pip/_vendor/pyproject_hooks/_in_process/_in_process.py\", line 373, in main\n      json_out[\"return_val\"] = hook(**hook_input[\"kwargs\"])\n                               ~~~~^^^^^^^^^^^^^^^^^^^^^^^^\n    File \"/opt/homebrew/Cellar/python@3.14/3.14.2/lib/python3.14/site-packages/pip/_vendor/pyproject_hooks/_in_process/_in_process.py\", line 178, in prepare_metadata_for_build_wheel\n      whl_basename = backend.build_wheel(metadata_directory, config_settings)\n    File \"/private/tmp/pip-build-env-mchr23g5/overlay/lib/python3.14/site-packages/hatchling/build.py\", line 58, in build_wheel\n      return os.path.basename(next(builder.build(directory=wheel_directory, versions=[\"standard\"])))\n                              ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    File \"/private/tmp/pip-build-env-mchr23g5/overlay/lib/python3.14/site-packages/hatchling/builders/plugin/interface.py\", line 149, in build\n      build_hook.initialize(version, build_data)\n      ~~~~~~~~~~~~~~~~~~~~",
+   "is_pr": false
+  },
+  {
+   "number": 34,
+   "title": "How to use under windows?",
+   "body": "So im using yt-dlp as an executable under windows. with the changes now, i need deno which is also just an executable, but the tutorial says i also need this. but the install instructions are for python. i usually use wsl for python stuff. does this work when ejs is installed in wsl, but yt-dlp and deno is in windows natively or should i move yt-dlp and deno also into the wsl environment?",
+   "is_pr": false
+  },
+  {
+   "number": 32,
+   "title": "NetBSD not supported by installer",
+   "body": "We have a yt-dlp package in pkgsrc for quite a long time now, since 2021.\nWhen I tried updating the yt-dlp package in pkgsrc to the new version requiring yt-dlp-ejs, I noticed that yt-dlp-ejs does not support NetBSD:\n```\n* Building wheel...\nBuilding with npm...\n\nadded 218 packages, and audited 219 packages in 15s\n\n57 packages are looking for funding\n  run `npm fund` for details\n\n2 high severity vulnerabilities\n\nTo address all issues, run:\n  npm audit fix\n\nRun `npm audit` for details.\n\n> bundle\n> rollup -c\n\n/scratch/wip/py-yt-dlp-ejs/work/yt_dlp_ejs-0.3.1/node_modules/rollup/dist/native.js:108\n        throw new Error(\n        ^\n\nError: Your current platform \"netbsd\" and architecture \"x64\" combination is not yet supported by the native Rollup build. Please use the WASM build \"@rollup/wasm-node\" instead.\n\nThe following platform-architecture combinations are supported:\nandroid-arm\nandroid-arm64\ndarwin-arm64\ndarwin-x64\nfreebsd-arm64\nfreebsd-x64\nlinux-arm\nlinux-arm (musl)\nlinux-arm64\nlinux-arm64 (musl)\nlinux-loong64\nlinux-ppc64\nlinux-riscv64\nlinux-riscv64 (musl)\nlinux-s390x\nlinux-x64\nlinux-x64 (musl)\nopenharmony-arm64\nwin32-arm64\nwin32-ia32\nwin32-x64\n\nIf this is important to you, please consider supporting Rollup to make a native build for your platform and architecture available.\n```\n(This is already using npm instead of deno, which does not support NetBSD either.)\nI have no knowledge about the npm ecosystem, can you please help support NetBSD again?\nCI Runners for NetBSD are available: https://github.com/vmactions/netbsd-vm",
+   "is_pr": false
+  },
+  {
+   "number": 31,
+   "title": "QuickJS is not recognized when installing 0.3.1 release from PyPi: `RuntimeError: One of 'deno', 'bun', or 'npm' could not be found.`",
+   "body": "QuickJS support has been added, but installation fails:\n```\n--->  Extracting yt_dlp_ejs-0.3.1.tar.gz\nExecuting:  cd \"/opt/local/var/macports/build/yt-dlp-ejs-488269f3/work\" && /usr/bin/gzip -dc '/opt/local/var/macports/distfiles/yt-dlp-ejs/0.3.1/yt_dlp_ejs-0.3.1.tar.gz' | /usr/bin/gnutar --no-same-owner -xf - \n--->  Configuring yt-dlp-ejs\n--->  Building yt-dlp-ejs\nExecuting:  cd \"/opt/local/var/macports/build/yt-dlp-ejs-488269f3/work/yt_dlp_ejs-0.3.1\" && /opt/local/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13 -m build --no-isolation --wheel --outdir /opt/local/var/macports/build/yt-dlp-ejs-488269f3/work \n* Getting build dependencies for wheel...\n* Building wheel...\nTraceback (most recent call last):\n  File \"/opt/local/Library/Frameworks/Python.framework/Versions/3.13/lib/python3.13/site-packages/pyproject_hooks/_in_process/_in_process.py\", line 389, in <module>\n    main()\n    ~~~~^^\n  File \"/opt/local/Library/Frameworks/Python.framework/Versions/3.13/lib/python3.13/site-packages/pyproject_hooks/_in_process/_in_process.py\", line 373, in main\n    json_out[\"return_val\"] = hook(**hook_input[\"kwargs\"])\n                             ~~~~^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/local/Library/Frameworks/Python.framework/Versions/3.13/lib/python3.13/site-packages/pyproject_hooks/_in_process/_in_process.py\", line 280, in build_wheel\n    return _build_backend().build_wheel(\n           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^\n        wheel_directory, config_settings, metadata_directory\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    )\n    ^\n  File \"/opt/local/Library/Frameworks/Python.framework/Versions/3.13/lib/python3.13/site-packages/hatchling/build.py\", line 58, in build_wheel\n    return os.path.basename(next(builder.build(directory=wheel_directory, versions=['standard'])))\n                            ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/local/Library/Frameworks/Python.framework/Versions/3.13/lib/python3.13/site-packages/hatchling/builders/plugin/interface.py\", line 147, in build\n    build_hook.initialize(version, build_data)\n    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/local/var/macports/build/yt-dlp-ejs-488269f3/work/yt_dlp_ejs-0.3.1/hatch_build.py\", line 29, in initialize\n    raise RuntimeError(\n    ...<2 lines>...\n    )\nRuntimeError: One of 'deno', 'bun', or 'npm' could not be found. Please install one of them to proceed with the build.\n\nERROR Backend subprocess exited when trying to invoke build_wheel\nCommand failed:  cd \"/opt/local/var/macports/build/yt-dlp-ejs-488269f3/work/yt_dlp_ejs-0.3.1\" && /opt/local/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13 -m build --no-isolation --wheel --outdir /opt/local/var/macports/build/yt-dlp-ejs-488269f3/work \nExit code: 1\n```",
+   "is_pr": false
+  },
+  {
+   "number": 30,
+   "title": "Consider using the vm module in node.js",
+   "body": "The [`Function()` evaling][1] could be replaced with [`vm.runInNewContext`][2] for better sandboxing.\n\n[1]: https://github.com/yt-dlp/ejs/blob/0.3.1/src/yt/solver/solvers.ts#L108\n[2]: https://nodejs.org/docs/latest/api/vm.html#vmruninnewcontextcode-contextobject-options",
+   "is_pr": false
+  },
+  {
+   "number": 29,
+   "title": "Provide js package locking for every build",
+   "body": "As per https://github.com/yt-dlp/ejs/issues/5#issuecomment-3522116927 we should provide locking for every build. A potential solution will have to:\n- [ ] Bootstrap itself\n  - From a clean start with only an interpreter, we must be able to install the required packages.\n    This is so that the JS bundling works when building the python package and only having the interpreter.\n- [ ] Only use a single lockfile or convert between them, so that after bumping all peers are locked to the same version.\n\nIdeas welcome, will provide some input on this later",
+   "is_pr": false
+  },
+  {
+   "number": 28,
+   "title": "will there be no problem using the latest version of yt-dlp-ejs if using the stable version of yt-dlp?",
+   "body": "will there be no problem to use yt-dlp-ejs update if using stable version of yt-dlp?",
+   "is_pr": false
+  },
+  {
+   "number": 23,
+   "title": "[MemoryLeak] There's no way to GC `player js` memory",
+   "body": "## Summary\n<img width=\"1105\" height=\"205\" alt=\"Image\" src=\"https://github.com/user-attachments/assets/ea746783-17d3-41c6-9141-7a0465e1d724\" />\n\nWhen you run test like `node --test`, test consumes over 2GB RAM.\n\nIt might be from `player javascript` variables.\n\n## How to produce\nRun test as `README.md` is shown.\n\n## Comment\nIt shouldn't be problem when using in production. (code just solves once)\nJust for `solvers.test.ts`..... (2+GB)",
+   "is_pr": false
+  },
+  {
+   "number": 13,
+   "title": "Override hash mismatch",
+   "body": "Dear developers,\n\nI'm using a current git version of ejs against https://github.com/Grub4K/yt-dlp.git#branch=feat/jsc-deno\n\nHow may I override the hash mismatch warnings?\n\n```\nWARNING: [youtube] [jsc:deno] Challenge solver lib script version 0.1.1.dev4+gbf12d39 is not supported (source: python package, variant: ScriptVariant.MINIFIED, supported version: 0.0.1)\nWARNING: [youtube] [jsc:deno] Hash mismatch on challenge solver core script (source: python package\n```",
+   "is_pr": false
+  },
+  {
+   "number": 6,
+   "title": "Consider generating deno lock file for yt.solver.deno.lib.js",
+   "body": "Add another layer of protection when resolving dependencies from npm remote when using the ` yt.solver.deno.lib.js` lib variant. \n\n1. Generate a lock file for the dependencies used in yt.solver.deno.lib.js from the main build lock file (#5)\n2. Ship the artifact alongside yt.solver.deno.lib.js (py package, include in yt-dlp repo, etc.)\n3. In yt-dlp, we supply the lockfile to deno when using yt.solver.deno.lib.js\n\nhttps://docs.deno.com/runtime/fundamentals/modules/#integrity-checking-and-lock-files\n\nI don't think we'll be able to do this for bun as there is no way to provide a custom lockfile location from what I can see.",
+   "is_pr": false
+  },
+  {
+   "number": 5,
+   "title": "Add a deno lock file for building",
+   "body": "Or ensure package-lock.json file is used by deno during build\n\nhttps://redirect.github.com/denoland/deno/issues/25815",
+   "is_pr": false
+  },
+  {
+   "number": 4,
+   "title": "Potentially reconsider language choice for AST implementation",
+   "body": "As stated in no. 2 of https://github.com/yt-dlp/yt-dlp/issues/14404, you decided to supersede the regex approach with a AST one (that is more maintainable). My current understanding is that the AST's function is to identify the JS functions. I am not sure what runs the functions then.\n\nStill, AST brings me to Parser Combinators and I just want to bring to your awareness that there might be languages with better support for that (than JS/TS), maybe you already know.\n\nHaskell:\n- https://diku-dk.github.io/ap-notes/chapter_3.html\n- https://hackage.haskell.org/package/megaparsec\n\nRust:\n- https://pest.rs\n- https://github.com/rust-bakery/nom\n\nOthers: _TBD_\n\nIrrespective of how the JS function is called, besides maintainability there might be potential of performance improvement by moving away from JS/TS.\n\nEven if you stick to your current choice, there's nothing too loose by reevaluating broader alternatives.",
+   "is_pr": false
+  },
+  {
+   "number": 2,
+   "title": "could break when yt-dlp loaded as a module",
+   "body": "I already used yt-dlp from git when it was using deno. That broke mpv usage of yt-dlp.\n\nWhen applications are using yt-dlp as a module, they bypass stuff like configs and environment variables, so they will probably not be able to find the js backend.\n\ntest it also as a loaded module and leave a way to configure the module so that older applications can keep using it as before..\n\nI'm opening the issue now, to try and avoid potential chaos later.",
+   "is_pr": false
+  },
+  {
+   "number": 93,
+   "title": "Update 4 Python dependencies",
+   "body": "<!-- BEGIN dlp-bot generated section -->\n\npackage | old | new | diff | changelog\n--------|-----|-----|------|----------\n[**`deno`**](<https://pypi.org/project/deno/>) | [2.9.***8***](<https://github.com/denoland/deno/releases/tag/v2.9.8>) | [2.9.***9***](<https://github.com/denoland/deno/releases/tag/v2.9.9>) | [`v2.9.8...v2.9.9`](<https://github.com/denoland/deno/compare/v2.9.8...v2.9.9>) | [Releases.md](<https://github.com/denoland/deno/blob/main/Releases.md>)\n[**`pip`**](<https://pypi.org/project/pip/>) | [26.3](<https://github.com/pypa/pip/releases/tag/26.3>) | [26.3.1](<https://github.com/pypa/pip/releases/tag/26.3.1>) | [`26.3...26.3.1`](<https://github.com/pypa/pip/compare/26.3...26.3.1>) | [news](<https://pip.pypa.io/en/stable/news/>)\n[**`ruff`**](<https://pypi.org/project/ruff/>) | [0.17.***6***](<https://github.com/astral-sh/ruff/releases/tag/0.17.6>) | [0.17.***7***](<https://github.com/astral-sh/ruff/releases/tag/0.17.7>) | [`0.17.6...0.17.7`](<https://github.com/astral-sh/ruff/compare/0.17.6...0.17.7>) | [CHANGELOG.md](<https://github.com/astral-sh/ruff/blob/main/CHANGELOG.md>)\n[**`tomlkit`**](<https://pypi.org/project/tomlkit/>) | [0.15.***2***](<https://github.com/python-poetry/tomlkit/releases/tag/0.15.2>) | [0.15.***3***](<https://github.com/python-poetry/tomlkit/releases/tag/0.15.3>) | [`0.15.2...0.15.3`](<https://github.com/python-poetry/tomlkit/compare/0.15.2...0.15.3>) | [CHANGELOG.md](<https://github.com/python-poetry/tomlkit/blob/master/CHANGELOG.md>)\n\n```\nUpdate 4 Python dependencies\n```\n\n\n```\n* Bump deno 2.9.8 => 2.9.9\n* Bump pip 26.3 => 26.3.1\n* Bump ruff 0.17.6 => 0.17.7\n* Bump tomlkit 0.15.2 => 0.15.3\n\n```\n\n<!-- END dlp-bot generated section -->\n\n\n---\n\n*This pull request is the product of [this GitHub Actions workflow run](https://github.com/yt-dlp/dlp-bot/actions/runs/50184763277).*",
+   "is_pr": true
+  },
+  {
+   "number": 92,
+   "title": "Bump actions/setup-node v7.1.0 => v7.2.0",
+   "body": "<!-- BEGIN dlp-bot generated section -->\n\nUpdated with `--exclude-newer 2026-12-05T00:00:39.554880Z`\n\naction | old | new | diff\n-------|-----|-----|-----\n[**`actions/setup-node`**](<https://github.com/actions/setup-node>) | [v7.***1.0***](<https://github.com/actions/setup-node/releases/tag/v7.1.0>) | [v7.***2.0***](<https://github.com/actions/setup-node/releases/tag/v7.2.0>) | [`949feb2...8fccf15`](<https://github.com/actions/setup-node/compare/949feb2413d6458794dcd2491c4babbbce0c15c1...8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce>)\n\nworkflow | updates\n---------|--------\n**`ci.yml`** | `actions/setup-node`\n\n```\nBump actions/setup-node v7.1.0 => v7.2.0\n\n```\n\n<!-- END dlp-bot generated section -->\n\n\n---\n\n*This pull request is the product of [this GitHub Actions workflow run](https://github.com/yt-dlp/dlp-bot/actions/runs/47451106397).*",
+   "is_pr": true
+  },
+  {
+   "number": 91,
+   "title": "Update tests",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 90,
+   "title": "Update 7 development dependencies",
+   "body": "<!-- BEGIN dlp-bot generated section -->\n\n\n##  Development dependencies\n\npackage | old | new | diff | homepage\n--------|-----|-----|------|---------\n[**`@types/bun`**](<https://www.npmjs.com/package/@types/bun>) | 1.4.***4*** | 1.4.***5*** |  | [link](<https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/bun>)\n[**`@types/deno`**](<https://www.npmjs.com/package/@types/deno>) | 2.7.***0*** | 2.7.***1*** |  | [link](<https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/deno>)\n[**`@types/node`**](<https://www.npmjs.com/package/@types/node>) | 26.6.***6*** | 26.6.***12*** |  | [link](<https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/node>)\n[**`bun-types`**](<https://www.npmjs.com/package/bun-types>) | 1.4.***4*** | 1.4.***5*** |  | [link](<https://bun.com>)\n[**`globals`**](<https://www.npmjs.com/package/globals>) | [17.***14.0***](<https://github.com/sindresorhus/globals/releases/tag/v17.14.0>) | [17.***15.0***](<https://github.com/sindresorhus/globals/releases/tag/v17.15.0>) | [`v17.14.0...v17.15.0`](<https://github.com/sindresorhus/globals/compare/v17.14.0...v17.15.0>) | [link](<https://github.com/sindresorhus/globals#readme>)\n[**`oxfmt`**](<https://www.npmjs.com/package/oxfmt>) | [0.***79.0***](<https://github.com/oxc-project/oxc/releases/tag/oxfmt_v0.79.0>) | [0.***83.0***](<https://github.com/oxc-project/oxc/releases/tag/oxfmt_v0.83.0>) | [`oxfmt_v0.79.0...oxfmt_v0.83.0`](<https://github.com/oxc-project/oxc/compare/oxfmt_v0.79.0...oxfmt_v0.83.0>) | [link](<https://oxc.rs/docs/guide/usage/formatter>)\n[**`oxlint`**](<https://www.npmjs.com/package/oxlint>) | [1.***94.0***](<https://github.com/oxc-project/oxc/releases/tag/oxlint_v1.94.0>) | [1.***98.0***](<https://github.com/oxc-project/oxc/releases/tag/oxlint_v1.98.0>) | [`oxlint_v1.94.0...oxlint_v1.98.0`](<https://github.com/oxc-project/oxc/compare/oxlint_v1.94.0...oxlint_v1.98.0>) | [link](<https://oxc.rs/docs/guide/usage/linter>)\n\n```\nUpdate 7 development dependencies\n```\n\n\n```\n* Bump @types/bun 1.4.4 => 1.4.5\n* Bump @types/deno 2.7.0 => 2.7.1\n* Bump @types/node 26.6.6 => 26.6.12\n* Bump bun-types 1.4.4 => 1.4.5\n* Bump globals 17.14.0 => 17.15.0\n* Bump oxfmt 0.79.0 => 0.83.0\n* Bump oxlint 1.94.0 => 1.98.0\n\n```\n\n<!-- END dlp-bot generated section -->\n\n\n---\n\n*This pull request is the product of [this GitHub Actions workflow run](https://github.com/yt-dlp/dlp-bot/actions/runs/50946844790).*",
+   "is_pr": true
+  },
+  {
+   "number": 89,
+   "title": "Update tests",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 88,
+   "title": "Pin Python build dependencies",
+   "body": "There is no canary build available for deno v2.9.8 and `denoland/setup-deno` gets 403'd too often for it to be reliable in the release workflow. Migrate to the deno PyPI package to build ejs.\n\nPin all Python build (and dev) dependencies, to be managed by dlp-bot.\n\n<!-- BEGIN dlp-bot generated section -->\n\npackage | old | new | diff | changelog\n--------|-----|-----|------|----------\n[**`build`**](<https://pypi.org/project/build/>) |  | 1.6.1 |  | [changelog.html](<https://build.pypa.io/en/stable/changelog.html>)\n[**`colorama`**](<https://pypi.org/project/colorama/>) |  | 0.4.6 |  | \n[**`deno`**](<https://pypi.org/project/deno/>) |  | 2.9.8 |  | [Releases.md](<https://github.com/denoland/deno/blob/main/Releases.md>)\n[**`hatch-vcs`**](<https://pypi.org/project/hatch-vcs/>) |  | 0.5.0 |  | [HISTORY.md](<https://github.com/ofek/hatch-vcs/blob/master/HISTORY.md>)\n[**`hatchling`**](<https://pypi.org/project/hatchling/>) |  | 1.33.0 |  | [history](<https://hatch.pypa.io/dev/history/hatchling/>)\n[**`packaging`**](<https://pypi.org/project/packaging/>) |  | 26.4 |  | \n[**`pathspec`**](<https://pypi.org/project/pathspec/>) |  | 1.1.1 |  | [changes.html](<https://python-path-specification.readthedocs.io/en/latest/changes.html>)\n[**`pip`**](<https://pypi.org/project/pip/>) |  | 26.3 |  | [news](<https://pip.pypa.io/en/stable/news/>)\n[**`pluggy`**](<https://pypi.org/project/pluggy/>) |  | 1.7.0 |  | [changelog.html](<https://pluggy.readthedocs.io/en/latest/changelog.html>)\n[**`pyproject-hooks`**](<https://pypi.org/project/pyproject-hooks/>) |  | 1.3.3 |  | [changelog.html](<https://pyproject-hooks.readthedocs.io/en/latest/changelog.html>)\n[**`ruff`**](<https://pypi.org/project/ruff/>) |  | 0.17.6 |  | [CHANGELOG.md](<https://github.com/astral-sh/ruff/blob/main/CHANGELOG.md>)\n[**`setuptools`**](<https://pypi.org/project/setuptools/>) |  | 84.2.1 |  | [history.html](<https://setuptools.pypa.io/en/stable/history.html>)\n[**`setuptools-scm`**](<https://pypi.org/project/setuptools-scm/>) |  | 10.3.4 |  | \n[**`tomlkit`**](<https://pypi.org/project/tomlkit/>) |  | 0.15.2 |  | [CHANGELOG.md](<https://github.com/python-poetry/tomlkit/blob/master/CHANGELOG.md>)\n[**`trove-classifiers`**](<https://pypi.org/project/trove-classifiers/>) |  | 2026.9.21.13 |  | \n[**`vcs-versioning`**](<https://pypi.org/project/vcs-versioning/>) |  | 2.6.0 |  | \n\n```\nUpdate 16 Python dependencies\n\n* Add build 1.6.1\n* Add colorama 0.4.6\n* Add deno 2.9.8\n* Add hatch-vcs 0.5.0\n* Add hatchling 1.33.0\n* Add packaging 26.4\n* Add pathspec 1.1.1\n* Add pip 26.3\n* Add pluggy 1.7.0\n* Add pyproject-hooks 1.3.3\n* Add ruff 0.17.6\n* Add setuptools 84.2.1\n* Add setuptools-scm 10.3.4\n* Add tomlkit 0.15.2\n* Add trove-classifiers 2026.9.21.13\n* Add vcs-versioning 2.6.0\n\n```\n\n<!-- END dlp-bot generated section -->\n",
+   "is_pr": true
+  },
+  {
+   "number": 87,
+   "title": "Run required CI on all branches",
+   "body": "Who thought not having CI run on fork PR branches was a good idea??? (it was me)",
+   "is_pr": true
+  },
+  {
+   "number": 86,
+   "title": "Add QuickJS integration tests",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 85,
+   "title": "Use latest Node 22 in CI",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 84,
+   "title": "Upgrade to Deno 2.9.8 in the release workflow",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 83,
+   "title": "Check for latest Python in CI/CD",
+   "body": "This is especially important to do in `release.yml`, since it ensures we'll get Python>=3.14.10: its bundled version of pip (and its vendored certifi) is patched for the eMudhra/emSign fiasco.",
+   "is_pr": true
+  },
+  {
+   "number": 82,
+   "title": "Remove Python 3.10 support",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 81,
+   "title": "Add prototype helper to setup",
+   "body": "Extends the filter to add every function call of a function that contains `x.y.z.prototype = ` to the body",
+   "is_pr": true
+  },
+  {
+   "number": 80,
+   "title": "Keep top-level inheritance calls when preprocessing players",
+   "body": "Closes #79\n\n### Problem\n\n`modifyPlayer()` removes every top-level expression statement that isn't an assignment or a literal. That includes the player's class inheritance calls such as `g.z(YD, g.Q)`. Player `05a4ffc0` has a kept top-level `var Rxb = new YD, ...`, which then runs without the inherited methods:\n\n```\nTypeError: a.addOnDisposeCallback is not a function\n    at g.X ...\n    at new YD ...\n```\n\nso no n challenge is solved and yt-dlp only gets storyboard images.\n\n### Change\n\n- `findInheritsHelper()` finds the player's inheritance helper by its shape (a two-parameter function that sets `X.prototype.constructor = X`) rather than by its minified name, which changes between players.\n- `modifyPlayer()` also keeps top-level calls to that helper.\n- Add player `05a4ffc0` (`main` variant) to the tests, with n outputs I checked end-to-end in yt-dlp (all formats listed for a video that failed before).\n\n### Testing\n\n- `node --test` with all fixtures downloaded: 160 pass, 0 fail.\n- With only `solvers.ts` reverted, the new `-05a4ffc0-main-` test fails with the error above.\n- `fmt:check` and `lint:check` are clean.\n\nOnly the `main` variant of `05a4ffc0` is covered. I haven't checked the other variants of that player.\n\n\ud83e\udd16 Generated with [Claude Code](https://claude.com/claude-code)\n",
+   "is_pr": true
+  },
+  {
+   "number": 78,
+   "title": "Update 2 actions in 1 workflow",
+   "body": "<!-- BEGIN dlp-bot generated section -->\n\nUpdated with `--exclude-newer 2026-12-01T01:47:48.117783Z`\n\naction | old | new | diff\n-------|-----|-----|-----\n[**`pnpm/action-setup`**](<https://github.com/pnpm/action-setup>) | [v6.1.***0***](<https://github.com/pnpm/action-setup/releases/tag/v6.1.0>) | [v6.1.***1***](<https://github.com/pnpm/action-setup/releases/tag/v6.1.1>) | [`ea17c68...73e4699`](<https://github.com/pnpm/action-setup/compare/ea17c68df8912ef543352723c149a84f56e3d413...73e46992e05b19abd31f2f3c20e0e7370d762115>)\n[**`zizmorcore/zizmor-action`**](<https://github.com/zizmorcore/zizmor-action>) | [v0.***8.0***](<https://github.com/zizmorcore/zizmor-action/releases/tag/v0.8.0>) | [v0.***9.2***](<https://github.com/zizmorcore/zizmor-action/releases/tag/v0.9.2>) | [`53290ba...1b4550e`](<https://github.com/zizmorcore/zizmor-action/compare/53290badfa369cb0bf7ad16342cb62c2fa47ac7b...1b4550e929643b8b26a62303c6bd64814271a4f1>)\n\nworkflow | updates\n---------|--------\n**`ci.yml`** | `zizmorcore/zizmor-action`, `pnpm/action-setup`\n\n```\nUpdate 2 actions in 1 workflow\n```\n\n\n```\n* Bump pnpm/action-setup v6.1.0 => v6.1.1\n* Bump zizmorcore/zizmor-action v0.8.0 => v0.9.2\n\n```\n\n<!-- END dlp-bot generated section -->\n\n\n---\n\n*This pull request is the product of [this GitHub Actions workflow run](https://github.com/yt-dlp/dlp-bot/actions/runs/46556078780).*",
+   "is_pr": true
+  },
+  {
+   "number": 77,
+   "title": "Add support for `tcl` variants",
+   "body": "- [x] I am the original author of the code in this PR, and I am willing to release it under [Unlicense](http://unlicense.org/)",
+   "is_pr": true
+  },
+  {
+   "number": 73,
+   "title": "Update 9 development dependencies",
+   "body": "<!-- BEGIN dlp-bot generated section -->\n\n\n##  Development dependencies\n\npackage | old | new | diff | homepage\n--------|-----|-----|------|---------\n[**`@types/bun`**](<https://www.npmjs.com/package/@types/bun>) | 1.***3.14*** | 1.***4.4*** |  | [link](<https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/bun>)\n[**`@types/node`**](<https://www.npmjs.com/package/@types/node>) | ***25.9.3*** | ***26.6.6*** |  | [link](<https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/node>)\n[**`bun-types`**](<https://www.npmjs.com/package/bun-types>) | 1.***3.14*** | 1.***4.4*** |  | [link](<https://bun.com>)\n[**`esbuild`**](<https://www.npmjs.com/package/esbuild>) | [0.28.***1***](<https://github.com/evanw/esbuild/releases/tag/v0.28.1>) | [0.28.***2***](<https://github.com/evanw/esbuild/releases/tag/v0.28.2>) | [`v0.28.1...v0.28.2`](<https://github.com/evanw/esbuild/compare/v0.28.1...v0.28.2>) | [link](<https://github.com/evanw/esbuild#readme>)\n[**`globals`**](<https://www.npmjs.com/package/globals>) | [17.***6.0***](<https://github.com/sindresorhus/globals/releases/tag/v17.6.0>) | [17.***14.0***](<https://github.com/sindresorhus/globals/releases/tag/v17.14.0>) | [`v17.6.0...v17.14.0`](<https://github.com/sindresorhus/globals/compare/v17.6.0...v17.14.0>) | [link](<https://github.com/sindresorhus/globals#readme>)\n[**`oxfmt`**](<https://www.npmjs.com/package/oxfmt>) | [0.***54.0***](<https://github.com/oxc-project/oxc/releases/tag/oxfmt_v0.54.0>) | [0.***79.0***](<https://github.com/oxc-project/oxc/releases/tag/oxfmt_v0.79.0>) | [`oxfmt_v0.54.0...oxfmt_v0.79.0`](<https://github.com/oxc-project/oxc/compare/oxfmt_v0.54.0...oxfmt_v0.79.0>) | [link](<https://oxc.rs/docs/guide/usage/formatter>)\n[**`oxlint`**](<https://www.npmjs.com/package/oxlint>) | [1.***69.0***](<https://github.com/oxc-project/oxc/releases/tag/oxlint_v1.69.0>) | [1.***94.0***](<https://github.com/oxc-project/oxc/releases/tag/oxlint_v1.94.0>) | [`oxlint_v1.69.0...oxlint_v1.94.0`](<https://github.com/oxc-project/oxc/compare/oxlint_v1.69.0...oxlint_v1.94.0>) | [link](<https://oxc.rs/docs/guide/usage/linter>)\n[**`tinypool`**](<https://www.npmjs.com/package/tinypool>) | [2.***1.0***](<https://github.com/tinylibs/tinypool/releases/tag/v2.1.0>) | [2.***2.0***](<https://github.com/tinylibs/tinypool/releases/tag/v2.2.0>) | [`v2.1.0...v2.2.0`](<https://github.com/tinylibs/tinypool/compare/v2.1.0...v2.2.0>) | [link](<https://github.com/tinylibs/tinypool#readme>)\n[**`undici-types`**](<https://www.npmjs.com/package/undici-types>) | [***7.24.6***](<https://github.com/nodejs/undici/releases/tag/v7.24.6>) | [***8.9.0***](<https://github.com/nodejs/undici/releases/tag/v8.9.0>) | [`v7.24.6...v8.9.0`](<https://github.com/nodejs/undici/compare/v7.24.6...v8.9.0>) | [link](<https://undici.nodejs.org>)\n\n```\nUpdate 9 development dependencies\n\n* Bump @types/bun 1.3.14 => 1.4.4\n* Bump @types/node 25.9.3 => 26.6.6\n* Bump bun-types 1.3.14 => 1.4.4\n* Bump esbuild 0.28.1 => 0.28.2\n* Bump globals",
+   "is_pr": true
+  },
+  {
+   "number": 71,
+   "title": "Update 11 actions in 2 workflows",
+   "body": "<!-- BEGIN dlp-bot generated section -->\n\nUpdated with `--exclude-newer 2026-10-26T15:48:54.579819Z`\n\naction | old | new | diff\n-------|-----|-----|-----\n[**`actions/cache`**](<https://github.com/actions/cache>) | [v***5.0.5***](<https://github.com/actions/cache/releases/tag/v5.0.5>) | [v***6.1.0***](<https://github.com/actions/cache/releases/tag/v6.1.0>) | [`27d5ce7...55cc834`](<https://github.com/actions/cache/compare/27d5ce7f107fe9357f9df03efb73ab90386fccae...55cc8345863c7cc4c66a329aec7e433d2d1c52a9>)\n[**`actions/checkout`**](<https://github.com/actions/checkout>) | [v7.0.***0***](<https://github.com/actions/checkout/releases/tag/v7.0.0>) | [v7.0.***1***](<https://github.com/actions/checkout/releases/tag/v7.0.1>) | [`9c091bb...3d3c42e`](<https://github.com/actions/checkout/compare/9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0...3d3c42e5aac5ba805825da76410c181273ba90b1>)\n[**`actions/download-artifact`**](<https://github.com/actions/download-artifact>) | [v8.0.***1***](<https://github.com/actions/download-artifact/releases/tag/v8.0.1>) | [v8.0.***2***](<https://github.com/actions/download-artifact/releases/tag/v8.0.2>) | [`3e5f45b...9000827`](<https://github.com/actions/download-artifact/compare/3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c...9000827ccba6bdab643e8b6fd33ac0654aef8333>)\n[**`actions/setup-node`**](<https://github.com/actions/setup-node>) | [v***6.4.0***](<https://github.com/actions/setup-node/releases/tag/v6.4.0>) | [v***7.1.0***](<https://github.com/actions/setup-node/releases/tag/v7.1.0>) | [`48b55a0...949feb2`](<https://github.com/actions/setup-node/compare/48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e...949feb2413d6458794dcd2491c4babbbce0c15c1>)\n[**`actions/setup-python`**](<https://github.com/actions/setup-python>) | [v***6.2.0***](<https://github.com/actions/setup-python/releases/tag/v6.2.0>) | [v***7.1.0***](<https://github.com/actions/setup-python/releases/tag/v7.1.0>) | [`a309ff8...6d4fd22`](<https://github.com/actions/setup-python/compare/a309ff8b426b58ec0e2a45f0f869d46889d02405...6d4fd22b20465ccc0f7354476588e8df7c9ca0e0>)\n[**`actions/upload-artifact`**](<https://github.com/actions/upload-artifact>) | [v7.0.***1***](<https://github.com/actions/upload-artifact/releases/tag/v7.0.1>) | [v7.0.***2***](<https://github.com/actions/upload-artifact/releases/tag/v7.0.2>) | [`043fb46...cf430e0`](<https://github.com/actions/upload-artifact/compare/043fb46d1a93c77aae656e7c1c64a875d1fc6a0a...cf430e030ddbb5b0abf93d22962f4752f3646cd9>)\n[**`astral-sh/ruff-action`**](<https://github.com/astral-sh/ruff-action>) | [v4.***0.0***](<https://github.com/astral-sh/ruff-action/releases/tag/v4.0.0>) | [v4.***1.0***](<https://github.com/astral-sh/ruff-action/releases/tag/v4.1.0>) | [`0ce1b0b...278981a`](<https://github.com/astral-sh/ruff-action/compare/0ce1b0bf8b818ef400413f810f8a11cdbda0034b...278981a28ce3188b1e39527901f38254bf3aac89>)\n[**`denoland/setup-deno`**](<https://github.com/denoland/setup-deno>) | [v2.0.***4***](<https://github.com/denoland/setup-deno/re",
+   "is_pr": true
+  },
+  {
+   "number": 70,
+   "title": "Update 2 actions in 2 workflows",
+   "body": "<!-- BEGIN dlp-bot generated section -->\n\nUpdated with `--exclude-newer 2026-06-20T17:17:56.550459Z`\n\naction | old | new | diff\n-------|-----|-----|-----\n[**`actions/checkout`**](<https://github.com/actions/checkout>) | [v***6.0.3***](<https://github.com/actions/checkout/releases/tag/v6.0.3>) | [v***7.0.0***](<https://github.com/actions/checkout/releases/tag/v7.0.0>) | [`df4cb1c...9c091bb`](<https://github.com/actions/checkout/compare/df4cb1c069e1874edd31b4311f1884172cec0e10...9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0>)\n[**`pnpm/action-setup`**](<https://github.com/pnpm/action-setup>) | [v6.0.***8***](<https://github.com/pnpm/action-setup/releases/tag/v6.0.8>) | [v6.0.***9***](<https://github.com/pnpm/action-setup/releases/tag/v6.0.9>) | [`0e279bb...0ebf471`](<https://github.com/pnpm/action-setup/compare/0e279bb959325dab635dd2c09392533439d90093...0ebf47130e4866e96fce0953f49152a61190b271>)\n\nworkflow | updates\n---------|--------\n**`ci.yml`** | `actions/checkout`, `pnpm/action-setup`\n**`release.yml`** | `actions/checkout`\n\n```\nUpdate 2 actions in 2 workflows\n\n* Bump actions/checkout v6.0.3 => v7.0.0\n* Bump pnpm/action-setup v6.0.8 => v6.0.9\n\n```\n\n<!-- END dlp-bot generated section -->\n\n\n---\n\n*This pull request is the product of [this GitHub Actions workflow run](https://github.com/bashonly/dlp-bot/actions/runs/27878315327).*",
+   "is_pr": true
+  },
+  {
+   "number": 69,
+   "title": "Test with Python 3.15",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 68,
+   "title": "Manage dependency cooldown via config files",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 67,
+   "title": "Update documentation and CI/CD",
+   "body": "Closes #64, Closes #65, Closes #66",
+   "is_pr": true
+  },
+  {
+   "number": 63,
+   "title": "Update 9 actions in 2 workflows",
+   "body": "<!-- BEGIN dlp-bot generated section -->\n\nUpdated with `--exclude-newer 2026-06-08T13:09:05.863938Z`\n\naction | old | new | diff\n-------|-----|-----|-----\n[**`actions/cache`**](<https://github.com/actions/cache>) | [v5.0.***4***](<https://github.com/actions/cache/releases/tag/v5.0.4>) | [v5.0.***5***](<https://github.com/actions/cache/releases/tag/v5.0.5>) | [`6682284...27d5ce7`](<https://github.com/actions/cache/compare/668228422ae6a00e4ad889ee87cd7109ec5666a7...27d5ce7f107fe9357f9df03efb73ab90386fccae>)\n[**`actions/checkout`**](<https://github.com/actions/checkout>) | [v6.0.***2***](<https://github.com/actions/checkout/releases/tag/v6.0.2>) | [v6.0.***3***](<https://github.com/actions/checkout/releases/tag/v6.0.3>) | [`de0fac2...df4cb1c`](<https://github.com/actions/checkout/compare/de0fac2e4500dabe0009e67214ff5f5447ce83dd...df4cb1c069e1874edd31b4311f1884172cec0e10>)\n[**`actions/setup-node`**](<https://github.com/actions/setup-node>) | [v6.***3.0***](<https://github.com/actions/setup-node/releases/tag/v6.3.0>) | [v6.***4.0***](<https://github.com/actions/setup-node/releases/tag/v6.4.0>) | [`53b8394...48b55a0`](<https://github.com/actions/setup-node/compare/53b83947a5a98c8d113130e565377fae1a50d02f...48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e>)\n[**`actions/upload-artifact`**](<https://github.com/actions/upload-artifact>) | [v7.0.***0***](<https://github.com/actions/upload-artifact/releases/tag/v7.0.0>) | [v7.0.***1***](<https://github.com/actions/upload-artifact/releases/tag/v7.0.1>) | [`bbbca2d...043fb46`](<https://github.com/actions/upload-artifact/compare/bbbca2ddaa5d8feaa63e36b76fdaad77386f024f...043fb46d1a93c77aae656e7c1c64a875d1fc6a0a>)\n[**`astral-sh/ruff-action`**](<https://github.com/astral-sh/ruff-action>) | [v***3.6.1***](<https://github.com/astral-sh/ruff-action/releases/tag/v3.6.1>) | [v***4.0.0***](<https://github.com/astral-sh/ruff-action/releases/tag/v4.0.0>) | [`4919ec5...0ce1b0b`](<https://github.com/astral-sh/ruff-action/compare/4919ec5cf1f49eff0871dbcea0da843445b837e6...0ce1b0bf8b818ef400413f810f8a11cdbda0034b>)\n[**`denoland/setup-deno`**](<https://github.com/denoland/setup-deno>) | [v2.0.***3***](<https://github.com/denoland/setup-deno/releases/tag/v2.0.3>) | [v2.0.***4***](<https://github.com/denoland/setup-deno/releases/tag/v2.0.4>) | [`e95548e...667a34c`](<https://github.com/denoland/setup-deno/compare/e95548e56dfa95d4e1a28d6f422fafe75c4c26fb...667a34cdef165d8d2b2e98dde39547c9daac7282>)\n[**`pnpm/action-setup`**](<https://github.com/pnpm/action-setup>) | [v***5.0.0***](<https://github.com/pnpm/action-setup/releases/tag/v5.0.0>) | [v***6.0.8***](<https://github.com/pnpm/action-setup/releases/tag/v6.0.8>) | [`fc06bc1...0e279bb`](<https://github.com/pnpm/action-setup/compare/fc06bc1257f339d1d5d8b3a19a8cae5388b55320...0e279bb959325dab635dd2c09392533439d90093>)\n[**`pypa/gh-action-pypi-publish`**](<https://github.com/pypa/gh-action-pypi-publish>) | [v1.***13.0***](<https://github.com/pypa/gh-action-pypi-publish/releases/tag/v1.13.0>)",
+   "is_pr": true
+  },
+  {
+   "number": 62,
+   "title": "CI/CD cleanup",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 61,
+   "title": "Replace prettier and eslint with oxfmt and oxlint",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 60,
+   "title": "Bump meriyah 6.1.4 => 7.4.2",
+   "body": "<!-- BEGIN dlp-bot generated section -->\n\n## Dependencies\n\npackage | old | new | diff | homepage\n--------|-----|-----|------|---------\n[**`meriyah`**](<https://www.npmjs.com/package/meriyah>) | [***6.1.4***](<https://github.com/meriyah/meriyah/releases/tag/v6.1.4>) | [***7.4.2***](<https://github.com/meriyah/meriyah/releases/tag/v7.4.2>) | [`v6.1.4...v7.4.2`](<https://github.com/meriyah/meriyah/compare/v6.1.4...v7.4.2>) | [link](<https://github.com/meriyah/meriyah>)\n\n<!-- END dlp-bot generated section -->\n\n",
+   "is_pr": true
+  },
+  {
+   "number": 59,
+   "title": "[IGNORE] Bump astring placeholder",
+   "body": "<!-- BEGIN dlp-bot generated section -->\n\n##  Development dependencies\n\npackage | old | new | diff | homepage\n--------|-----|-----|------|---------\n[**`@eslint-community/eslint-utils`**](<https://www.npmjs.com/package/@eslint-community/eslint-utils>) | [4.9.***0***](<https://github.com/eslint-community/eslint-utils/releases/tag/v4.9.0>) | [4.9.***1***](<https://github.com/eslint-community/eslint-utils/releases/tag/v4.9.1>) | [`v4.9.0...v4.9.1`](<https://github.com/eslint-community/eslint-utils/compare/v4.9.0...v4.9.1>) | [link](<https://github.com/eslint-community/eslint-utils#readme>)\n[**`@eslint/config-array`**](<https://www.npmjs.com/package/@eslint/config-array>) | [0.21.***1***](<https://github.com/eslint/rewrite/releases/tag/config-array-v0.21.1>) | [0.21.***2***](<https://github.com/eslint/rewrite/releases/tag/config-array-v0.21.2>) | [`config-array-v0.21.1...config-array-v0.21.2`](<https://github.com/eslint/rewrite/compare/config-array-v0.21.1...config-array-v0.21.2>) | [link](<https://github.com/eslint/rewrite/tree/main/packages/config-array#readme>)\n[**`@eslint/core`**](<https://www.npmjs.com/package/@eslint/core>) | [0.***17.0***](<https://github.com/eslint/rewrite/releases/tag/core-v0.17.0>) | [0.***16.0***](<https://github.com/eslint/rewrite/releases/tag/core-v0.16.0>) | [`core-v0.17.0...core-v0.16.0`](<https://github.com/eslint/rewrite/compare/core-v0.17.0...core-v0.16.0>) | [link](<https://github.com/eslint/rewrite/tree/main/packages/core#readme>)\n[**`@eslint/eslintrc`**](<https://www.npmjs.com/package/@eslint/eslintrc>) | [3.3.***3***](<https://github.com/eslint/eslintrc/releases/tag/eslintrc-v3.3.3>) | [3.3.***5***](<https://github.com/eslint/eslintrc/releases/tag/eslintrc-v3.3.5>) | [`eslintrc-v3.3.3...eslintrc-v3.3.5`](<https://github.com/eslint/eslintrc/compare/eslintrc-v3.3.3...eslintrc-v3.3.5>) | [link](<https://github.com/eslint/eslintrc#readme>)\n[**`@humanfs/core`**](<https://www.npmjs.com/package/@humanfs/core>) | [0.19.***1***](<https://github.com/humanwhocodes/humanfs/releases/tag/core-v0.19.1>) | [0.19.***2***](<https://github.com/humanwhocodes/humanfs/releases/tag/core-v0.19.2>) | [`core-v0.19.1...core-v0.19.2`](<https://github.com/humanwhocodes/humanfs/compare/core-v0.19.1...core-v0.19.2>) | [link](<https://github.com/humanwhocodes/humanfs#readme>)\n[**`@humanfs/node`**](<https://www.npmjs.com/package/@humanfs/node>) | [0.16.***7***](<https://github.com/humanwhocodes/humanfs/releases/tag/node-v0.16.7>) | [0.16.***8***](<https://github.com/humanwhocodes/humanfs/releases/tag/node-v0.16.8>) | [`node-v0.16.7...node-v0.16.8`](<https://github.com/humanwhocodes/humanfs/compare/node-v0.16.7...node-v0.16.8>) | [link](<https://github.com/humanwhocodes/humanfs#readme>)\n[**`@humanfs/types`**](<https://www.npmjs.com/package/@humanfs/types>) |  | 0.15.0 |  | [link](<https://github.com/humanwhocodes/humanfs#readme>)\n[**`@types/react`**](<https://www.npmjs.com/package/@types/react>) | 19.2.***7*** | 19.2.***14*** |  | [link](<https:/",
+   "is_pr": true
+  },
+  {
+   "number": 58,
+   "title": "Update 11 development dependencies",
+   "body": "<!-- BEGIN dlp-bot generated section -->\n\n\n##  Development dependencies\n\npackage | old | new | diff | homepage\n--------|-----|-----|------|---------\n[**`@types/bun`**](<https://www.npmjs.com/package/@types/bun>) | 1.3.***0*** | 1.3.***14*** |  | [link](<https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/bun>)\n[**`@types/deno`**](<https://www.npmjs.com/package/@types/deno>) | 2.***5.0*** | 2.***7.0*** |  | [link](<https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/deno>)\n[**`@types/node`**](<https://www.npmjs.com/package/@types/node>) | ***24.8.1*** | ***25.9.3*** |  | [link](<https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/node>)\n[**`@types/react`**](<https://www.npmjs.com/package/@types/react>) | 19.2.7 |  |  | [link](<https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/react>)\n[**`bun-types`**](<https://www.npmjs.com/package/bun-types>) | 1.3.***0*** | 1.3.***14*** |  | [link](<https://bun.com>)\n[**`csstype`**](<https://www.npmjs.com/package/csstype>) | 3.2.3 |  |  | [link](<https://github.com/frenic/csstype#readme>)\n[**`esbuild`**](<https://www.npmjs.com/package/esbuild>) | [0.28.***0***](<https://github.com/evanw/esbuild/releases/tag/v0.28.0>) | [0.28.***1***](<https://github.com/evanw/esbuild/releases/tag/v0.28.1>) | [`v0.28.0...v0.28.1`](<https://github.com/evanw/esbuild/compare/v0.28.0...v0.28.1>) | [link](<https://github.com/evanw/esbuild#readme>)\n[**`globals`**](<https://www.npmjs.com/package/globals>) | [***16.4.0***](<https://github.com/sindresorhus/globals/releases/tag/v16.4.0>) | [***17.6.0***](<https://github.com/sindresorhus/globals/releases/tag/v17.6.0>) | [`v16.4.0...v17.6.0`](<https://github.com/sindresorhus/globals/compare/v16.4.0...v17.6.0>) | [link](<https://github.com/sindresorhus/globals#readme>)\n[**`oxfmt`**](<https://www.npmjs.com/package/oxfmt>) | 0.***48.0*** | 0.***54.0*** |  | [link](<https://oxc.rs/docs/guide/usage/formatter>)\n[**`oxlint`**](<https://www.npmjs.com/package/oxlint>) | [1.***63.0***](<https://github.com/oxc-project/oxc/releases/tag/apps_v1.63.0>) | [1.***69.0***](<https://github.com/oxc-project/oxc/releases/tag/apps_v1.69.0>) | [`apps_v1.63.0...apps_v1.69.0`](<https://github.com/oxc-project/oxc/compare/apps_v1.63.0...apps_v1.69.0>) | [link](<https://oxc.rs/docs/guide/usage/linter>)\n[**`undici-types`**](<https://www.npmjs.com/package/undici-types>) | [7.***14.0***](<https://github.com/nodejs/undici/releases/tag/v7.14.0>) | [7.***24.6***](<https://github.com/nodejs/undici/releases/tag/v7.24.6>) | [`v7.14.0...v7.24.6`](<https://github.com/nodejs/undici/compare/v7.14.0...v7.24.6>) | [link](<https://undici.nodejs.org>)\n\n```\nUpdate 11 development dependencies\n\n* Bump @types/bun 1.3.0 => 1.3.14\n* Bump @types/deno 2.5.0 => 2.7.0\n* Bump @types/node 24.8.1 => 25.9.3\n* Bump bun-types 1.3.0 => 1.3.14\n* Bump esbuild 0.28.0 => 0.28.1\n* Bump globals 16.4.0 => 17.6.0\n* Bump oxfmt 0.48.0 => 0.54.0\n* Bump oxlint 1.63.0 => 1.69.0\n* Bump undici-types",
+   "is_pr": true
+  },
+  {
+   "number": 57,
+   "title": "Bump actions pins",
+   "body": "### Updated 1 action in 1 workflow:\n\n* **`actions/cache`**: **v5.0.3** **\u2192** [**v5.0.4**](https://github.com/actions/cache/releases/tag/v5.0.4) *compare:* [`cdf6c1fa...66822842`](https://github.com/actions/cache/compare/cdf6c1fa76f9f475f3d7449005a359c84ca0f306...668228422ae6a00e4ad889ee87cd7109ec5666a7)",
+   "is_pr": true
+  },
+  {
+   "number": 56,
+   "title": "Expose `window` global as `self`",
+   "body": "See https://github.com/yt-dlp/yt-dlp/issues/16256",
+   "is_pr": true
+  },
+  {
+   "number": 55,
+   "title": "Bump actions pins",
+   "body": "### Updated 10 actions in 2 workflows:\n\n* **`actions/cache`**: **v5.0.1** **\u2192** [**v5.0.3**](https://github.com/actions/cache/releases/tag/v5.0.3) *compare:* [`9255dc7a...cdf6c1fa`](https://github.com/actions/cache/compare/9255dc7a253b0ccc959486e2bca901246202afeb...cdf6c1fa76f9f475f3d7449005a359c84ca0f306)\n* **`actions/checkout`**: **v6.0.1** **\u2192** [**v6.0.2**](https://github.com/actions/checkout/releases/tag/v6.0.2) *compare:* [`8e8c483d...de0fac2e`](https://github.com/actions/checkout/compare/8e8c483db84b4bee98b60c0593521ed34d9990e8...de0fac2e4500dabe0009e67214ff5f5447ce83dd)\n* **`actions/download-artifact`**: **v7.0.0** **\u2192** [**v8.0.1**](https://github.com/actions/download-artifact/releases/tag/v8.0.1) *compare:* [`37930b1c...3e5f45b2`](https://github.com/actions/download-artifact/compare/37930b1c2abaa49bbe596cd826c3c89aef350131...3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c)\n* **`actions/setup-node`**: **v6.1.0** **\u2192** [**v6.3.0**](https://github.com/actions/setup-node/releases/tag/v6.3.0) *compare:* [`395ad326...53b83947`](https://github.com/actions/setup-node/compare/395ad3262231945c25e8478fd5baf05154b1d79f...53b83947a5a98c8d113130e565377fae1a50d02f)\n* **`actions/setup-python`**: **v6.1.0** **\u2192** [**v6.2.0**](https://github.com/actions/setup-python/releases/tag/v6.2.0) *compare:* [`83679a89...a309ff8b`](https://github.com/actions/setup-python/compare/83679a892e2d95755f2dac6acb0bfd1e9ac5d548...a309ff8b426b58ec0e2a45f0f869d46889d02405)\n* **`actions/upload-artifact`**: **v6.0.0** **\u2192** [**v7.0.0**](https://github.com/actions/upload-artifact/releases/tag/v7.0.0) *compare:* [`b7c566a7...bbbca2dd`](https://github.com/actions/upload-artifact/compare/b7c566a772e6b6bfb58ed0dc250532a479d7789f...bbbca2ddaa5d8feaa63e36b76fdaad77386f024f)\n* **`astral-sh/ruff-action`**: **v3.5.1** **\u2192** [**v3.6.1**](https://github.com/astral-sh/ruff-action/releases/tag/v3.6.1) *compare:* [`57714a7c...4919ec5c`](https://github.com/astral-sh/ruff-action/compare/57714a7c8a2e59f32539362ba31877a1957dded1...4919ec5cf1f49eff0871dbcea0da843445b837e6)\n* **`oven-sh/setup-bun`**: **v2.0.2** **\u2192** [**v2.2.0**](https://github.com/oven-sh/setup-bun/releases/tag/v2.2.0) *compare:* [`735343b6...0c5077e5`](https://github.com/oven-sh/setup-bun/compare/735343b667d3e6f658f44d0eca948eb6282f2b76...0c5077e51419868618aeaa5fe8019c62421857d6)\n* **`pnpm/action-setup`**: **v4.2.0** **\u2192** [**v5.0.0**](https://github.com/pnpm/action-setup/releases/tag/v5.0.0) *compare:* [`41ff7265...fc06bc12`](https://github.com/pnpm/action-setup/compare/41ff72655975bd51cab0327fa583b6e92b6d3061...fc06bc1257f339d1d5d8b3a19a8cae5388b55320)\n* **`zizmorcore/zizmor-action`**: **v0.3.0** **\u2192** [**v0.5.2**](https://github.com/zizmorcore/zizmor-action/releases/tag/v0.5.2) *compare:* [`e639db99...71321a20`](https://github.com/zizmorcore/zizmor-action/compare/e639db99335bc9038abc0e066dfcd72e23d26fb4...71321a20a9ded102f6e9ce5718a2fcec2c4f70d8)\n\n### Also:\n- Updated `actionlint` from `v1.7.9` to [`v1.7.11`](https://github.com/rhysd/",
+   "is_pr": true
+  },
+  {
+   "number": 54,
+   "title": "Fix sig value encoding",
+   "body": "Closes #51",
+   "is_pr": true
+  },
+  {
+   "number": 53,
+   "title": "Solve new player variants",
+   "body": "Thanks to [@gluebyte](<https://routinehub.co/user/gluebyte>) for pointing me into the right direction",
+   "is_pr": true
+  },
+  {
+   "number": 49,
+   "title": "Dev and runtime improvements",
+   "body": "Cherry picked and cleaned up from #47 ",
+   "is_pr": true
+  },
+  {
+   "number": 48,
+   "title": "fix: sig extraction in main variant of player `4e51e895`",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 47,
+   "title": "Fix sig solving for tce and es6 player variants",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 46,
+   "title": "Do not throw eagerly upon not finding possibility",
+   "body": "Instead we create a function `(sig) => {throw \"found 0 sig function possibilities\"}`, which however will be embedded in the prepared player...",
+   "is_pr": true
+  },
+  {
+   "number": 45,
+   "title": "Use esbuild instead of rollup",
+   "body": "Fixes #42\n\nStill work in progress as yt-dlp will have to be adapted for the resulting bundles for testing.\n\nThis is slightly problematic as we `deno task bundle` to use `deno`, nothing else. We could keep it like this and just keep the precedence logic.\n\nThis also gets rid of some dependencies and moves all of the building logic into Python land, so we don't ever have to invoke javascript for the actual building part.",
+   "is_pr": true
+  },
+  {
+   "number": 44,
+   "title": "Implement player js caching",
+   "body": "Fallback to the latest player cache which should prevent having to redownload all players every time",
+   "is_pr": true
+  },
+  {
+   "number": 43,
+   "title": "Fix sig extraction in `tce` variant of player `c1c87fb0`",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 41,
+   "title": "Fix windows build with bun and wrapper files",
+   "body": "Not explicitly providing the full path makes `.cmd` and `.bat` files not work; a simple oversight in coding and review.",
+   "is_pr": true
+  },
+  {
+   "number": 40,
+   "title": "Harden CI/CD pipeline",
+   "body": "This pull request adds a [zizmor](https://github.com/zizmorcore/zizmor) audit of GHA workflows via [zizmor-action](https://github.com/zizmorcore/zizmor-action).\n\nMany of the changes in this PR are to comply with [zizmor's audit rules](https://docs.zizmor.sh/audits/), including:\n\n- [**Pin all actions to commit hashes instead of symbolic references**](https://docs.zizmor.sh/audits/#unpinned-uses)\n\n- [**Explicitly set `GITHUB_TOKEN` permissions at the job level**](https://docs.zizmor.sh/audits/#excessive-permissions)\n    - > ...workflows should almost always set `permissions: {}` at the workflow level to disable all permissions by default, and then set specific job-level permissions as needed.\n\n- [**Add explanatory comments to `permissions:` blocks for any permission besides `contents: read`**](https://docs.zizmor.sh/audits/#undocumented-permissions)\n\n- [**Use `actions/checkout` with `persist-credentials: false` whenever possible**](https://docs.zizmor.sh/audits/#artipacked)\n    - > Unless needed for git operations, [actions/checkout](https://github.com/actions/checkout) should be used with `persist-credentials: false`. If the persisted credential is needed, it should be made explicit with `persist-credentials: true`.\n\n- [**Set a `name` for all job definitions**](https://docs.zizmor.sh/audits/#anonymous-definition)\n\n- [**Remove all usage of `actions/cache` from our release pipeline**](https://docs.zizmor.sh/audits/#cache-poisoning)\n    - > In general, you should avoid using previously cached CI state within workflows intended to publish build artifacts\n    - https://adnanthekhan.com/2024/05/06/the-monsters-in-your-build-cache-github-actions-cache-poisoning/\n    - https://adnanthekhan.com/2024/12/21/cacheract-the-monster-in-your-build-cache/\n\n---\n\nIn addition, there are some changes **unrelated** to the zizmor audit rules:\n\n- Explicitly set `shell: bash` for several steps, either to avoid `pwsh` on Windows runners ***or*** to ensure that `pipefail` is set (since it is *not* set without an explicit `shell: bash`)\n\n- Set `$ErrorActionPreference` to `\"Stop\"` and `$PSNativeCommandUseErrorActionPreference` to `$true` in all `pwsh` code contexts to ensure the steps will fail on non-zero exit codes\n\n- Rename the `ruff-lint` and `ruff-format` jobs to `ruff_lint` and `ruff_format` for consistency",
+   "is_pr": true
+  },
+  {
+   "number": 39,
+   "title": "Documentation and CI improvements",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 38,
+   "title": "Remove build dependency on node; add lock for every package manager",
+   "body": "Add all lockfiles for all supported engines.\n\n~~Still requires the CI and README.md update to go back before we used `pnpm`.~~ DONE!\nNative installation via `deno`, `bun` and `npm` are available again.\n\nCloses #37",
+   "is_pr": true
+  },
+  {
+   "number": 36,
+   "title": "Bump `actions/checkout` to v6",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 35,
+   "title": "Use `pnpm` binary if available",
+   "body": "Use `pnpm` binary for building if available.\n\nSee https://github.com/yt-dlp/ejs/issues/29#issuecomment-3620978742",
+   "is_pr": true
+  },
+  {
+   "number": 33,
+   "title": "Switch to `pnpm`",
+   "body": "Fixes #29\n\nThis bootstraps itself (`python pnpm.py ...`) and has a single lockfile (`pnpm-lock.yaml`).\n\nTODOs:\n- [x] Make `pnpm.py` executable\n- [x] Update documentation\n- [x] Use the `packageManager` field in `package.json` instead of adding to `devDependencies`\n",
+   "is_pr": true
+  },
+  {
+   "number": 27,
+   "title": "Include test data directory in sdist",
+   "body": "Currently, the `src/yt/solver/test/players` directory for test data only exists if the repository is cloned, and users of the source distribution tarball need to manually create this directory before they can run tests or else `download.ts` will error. This PR fixes that",
+   "is_pr": true
+  },
+  {
+   "number": 26,
+   "title": "Fix `es6` and `tv_es6` n func extraction",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 25,
+   "title": "Add build time lockfile for deno",
+   "body": "Closes #5 ",
+   "is_pr": true
+  },
+  {
+   "number": 24,
+   "title": "Feat: Partial Sandboxing with `node:vm` (2)",
+   "body": "## Summary\nRe-implementation of #16 feature.\n\n`solvers.ts` - `getFromPrepared` is still available (not vm) for comparing but I recommend to use `solveAll` function.\n\n## Reference\nNode.js vm: https://nodejs.org/api/vm.html\nNode.js permission model (there's no alternative for bun): https://nodejs.org/docs/latest-v24.x/api/permissions.html#permission-model\n",
+   "is_pr": true
+  },
+  {
+   "number": 22,
+   "title": "Fix encoding for Windows",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 21,
+   "title": "Do not run CI on tag pushes",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 20,
+   "title": "Finalize for release",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 19,
+   "title": "Cache player JS test data on GitHub Actions",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 18,
+   "title": "Add formatting/linting CI",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 17,
+   "title": "Add Python module test",
+   "body": "",
+   "is_pr": true
+  },
+  {
+   "number": 16,
+   "title": "[Draft] Feat: Partial sandboxing with `node:vm`",
+   "body": "https://nodejs.org/docs/latest-v24.x/api/permissions.html#permission-model\n\n`node:vm` provides basic sandboxing by blocking access `require`.\n\nThis should be good at blocking some bad code but it still be valuable by prototype pollution.\n\nSo how about using [Node.js permission model](https://nodejs.org/docs/latest-v24.x/api/permissions.html#permission-model) with `node:vm`?\n\nThis is draft PR because I'm not sure about my code.",
+   "is_pr": true
+  },
+  {
+   "number": 15,
+   "title": "Use `importlib.resources.files()` api",
+   "body": "Deprecation and undeprecation stuff in Python",
+   "is_pr": true
+  },
+  {
+   "number": 14,
+   "title": "Build and CI fixes",
+   "body": "",
+   "is_pr": true
+  }
+ ]
+}

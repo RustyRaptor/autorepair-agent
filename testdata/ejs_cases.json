@@ -1,0 +1,36 @@
+[
+ {
+  "error_text": "Player `05a4ffc0` fails in the solver with `TypeError: a.addOnDisposeCallback is not a function`, so the n challenge isn't solved. yt-dlp then returns only storyboard images and downloads fail with `Requested format is not available`.",
+  "relevant": [
+   79
+  ]
+ },
+ {
+  "error_text": "ELIFECYCLE\u2009 Command failed.",
+  "relevant": [
+   37
+  ]
+ },
+ {
+  "error_text": "Error: Your current platform \"netbsd\" and architecture \"x64\" combination is not yet supported by the native Rollup build. Please use the WASM build \"@rollup/wasm-node\" instead.",
+  "relevant": [
+   32
+  ]
+ },
+ {
+  "error_text": "RuntimeError: One of 'deno', 'bun', or 'npm' could not be found. Please install one of them to proceed with the build.",
+  "relevant": [
+   31
+  ]
+ },
+ {
+  "error_text": "WARNING: [youtube] [jsc:deno] Challenge solver lib script version 0.1.1.dev4+gbf12d39 is not supported (source: python package, variant: ScriptVariant.MINIFIED, supported version: 0.0.1)",
+  "relevant": [
+   13
+  ]
+ },
+ {
+  "error_text": "dev.lavalink.youtube.AllClientsFailedException: (yts.version: 1.18.2) All clients failed to load the item. Client [TVHTML5] failed: The page needs to be reloaded. Client [WEB] failed: No supported audio streams available",
+  "relevant": []
+ }
+]
