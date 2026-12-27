@@ -1,0 +1,171 @@
+package daemon
+
+import (
+	"context"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/RustyRaptor/autorepair-agent/internal/core"
+	"github.com/RustyRaptor/autorepair-agent/internal/ports"
+	"github.com/RustyRaptor/autorepair-agent/internal/store"
+)
+
+type fakeAdapter struct {
+	healthy   bool
+	remedies  []ports.Remedy
+	applied   []string
+	events    []ports.Event
+	probeErr  error
+	applyErr  error
+	probeCall int
+}
+
+func (f *fakeAdapter) Name() string { return "fake" }
+func (f *fakeAdapter) Probe(context.Context) (ports.Health, error) {
+	f.probeCall++
+	if f.probeErr != nil {
+		return ports.Health{}, f.probeErr
+	}
+	if f.healthy {
+		return ports.Health{OK: true}, nil
+	}
+	return ports.Health{OK: false, Failure: &ports.Failure{Class: ports.ClassClient, Signature: "allclientsfailedexception"}}, nil
+}
+
+func (f *fakeAdapter) Failures(context.Context, time.Time) ([]ports.Failure, error) { return nil, nil }
+
+func (f *fakeAdapter) Remedies() []ports.Remedy { return f.remedies }
+
+func (f *fakeAdapter) Apply(_ context.Context, r ports.Remedy) error {
+	if f.applyErr != nil {
+		return f.applyErr
+	}
+	f.applied = append(f.applied, r.Name)
+	return nil
+}
+func (f *fakeAdapter) Upstreams() []ports.Upstream { return nil }
+func (f *fakeAdapter) Workspace(context.Context, ports.Failure) (ports.Workspace, error) {
+	return ports.Workspace{}, nil
+}
+
+func (f *fakeAdapter) Notify(_ context.Context, e ports.Event) error {
+	f.events = append(f.events, e)
+	return nil
+}
+
+var t0 = time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+
+func newDaemon(t *testing.T, a *fakeAdapter) *Daemon {
+	t.Helper()
+	d, _ := newClockedDaemon(t, a)
+	return d
+}
+
+// newClockedDaemon also returns the clock so a test can advance it.
+func newClockedDaemon(t *testing.T, a *fakeAdapter) (*Daemon, *time.Time) {
+	t.Helper()
+	clock := t0
+	d := &Daemon{
+		Adapter: a, Store: store.New(t.TempDir()), Config: DefaultConfig(),
+		Now: func() time.Time { return clock },
+		Log: io.Discard,
+	}
+	return d, &clock
+}
+
+func TestHealthyProbeSchedulesNextCheckTwoHoursOut(t *testing.T) {
+	a := &fakeAdapter{healthy: true}
+	d := newDaemon(t, a)
+	worked, err := d.Tick(context.Background())
+	if err != nil || !worked {
+		t.Fatalf("worked %v err %v", worked, err)
+	}
+	session, _ := d.Store.Load()
+	if session.Phase != core.PhaseDetect || session.NextDue.Sub(t0) != 2*time.Hour {
+		t.Fatalf("session %+v", session)
+	}
+	if len(a.events) != 0 {
+		t.Fatalf("a healthy probe must not notify: %v", a.events)
+	}
+}
+
+func TestFailedProbeOpensAnIncidentAndNotifies(t *testing.T) {
+	a := &fakeAdapter{remedies: []ports.Remedy{{Name: "restart-bot", Kind: ports.RemedyRestart}}}
+	d := newDaemon(t, a)
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	session, _ := d.Store.Load()
+	if session.Phase != core.PhaseRecover || session.Incident == "" {
+		t.Fatalf("session %+v", session)
+	}
+	if len(a.events) != 1 || !strings.Contains(a.events[0].Detail, "client-failure") {
+		t.Fatalf("events %+v", a.events)
+	}
+}
+
+func TestRecoverAppliesTheNextRemedyUntilHealthy(t *testing.T) {
+	a := &fakeAdapter{remedies: []ports.Remedy{{Name: "restart-bot"}, {Name: "restart-cipher"}}}
+	d, clock := newClockedDaemon(t, a)
+	// Phase 0 failed -> phase 1.
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// First remedy, still broken.
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.applied) != 1 || a.applied[0] != "restart-bot" {
+		t.Fatalf("applied %v", a.applied)
+	}
+	// The target recovers: the next due tick probes healthy and resets.
+	a.healthy = true
+	*clock = clock.Add(5 * time.Hour)
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	session, _ := d.Store.Load()
+	if session.Phase != core.PhaseDetect || session.Attempts != 0 {
+		t.Fatalf("session %+v", session)
+	}
+}
+
+func TestNotDueDoesNothing(t *testing.T) {
+	a := &fakeAdapter{healthy: true}
+	d := newDaemon(t, a)
+	if err := d.Store.Save(core.Session{Version: core.SessionVersion, NextDue: t0.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	worked, err := d.Tick(context.Background())
+	if err != nil || worked || a.probeCall != 0 {
+		t.Fatalf("worked %v err %v probes %d", worked, err, a.probeCall)
+	}
+}
+
+func TestUnwiredPhaseNotifiesAndCountsTheAttempt(t *testing.T) {
+	a := &fakeAdapter{}
+	d := newDaemon(t, a)
+	if err := d.Store.Save(core.Session{Version: core.SessionVersion, Phase: core.PhaseSearchDeterministic, Incident: "inc"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	session, _ := d.Store.Load()
+	if session.Attempts != 1 || session.Phase != core.PhaseSearchDeterministic {
+		t.Fatalf("session %+v", session)
+	}
+	if len(a.events) != 1 || a.events[0].Outcome != "blocked" {
+		t.Fatalf("events %+v", a.events)
+	}
+}
+
+func TestProbeErrorIsReportedNotSwallowed(t *testing.T) {
+	a := &fakeAdapter{probeErr: context.DeadlineExceeded}
+	d := newDaemon(t, a)
+	if _, err := d.Tick(context.Background()); err == nil {
+		t.Fatal("probe error swallowed")
+	}
+}
