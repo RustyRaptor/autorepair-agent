@@ -22,17 +22,21 @@ func (p *PatchTester) ApplyAndTest(ctx context.Context, patch string) error {
 	if p.Run == nil {
 		p.Run = defaultRunner
 	}
+	// Clean slate first: a leftover from an earlier candidate would make the
+	// apply or the build test the wrong tree.
+	p.reset(ctx)
 	if _, err := p.Run(ctx, "git", "-C", p.Workspace, "apply", "--check", "-"); err != nil {
 		return fmt.Errorf("patch does not apply: %w", err)
 	}
 	if _, err := p.Run(ctx, "git", "-C", p.Workspace, "apply", "-"); err != nil {
 		return fmt.Errorf("apply: %w", err)
 	}
-	defer func() { p.reset(ctx) }()
 	out, err := p.Run(ctx, p.TestCommand[0], p.TestCommand[1:]...)
 	if err != nil {
+		p.reset(ctx)
 		return fmt.Errorf("tests failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
+	// A passing patch stays applied so promotion can build from this tree.
 	return nil
 }
 

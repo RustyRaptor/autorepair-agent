@@ -24,13 +24,13 @@ type Applier struct {
 	Diffs   DiffFetcher
 	Patcher Patcher
 	// Promote makes a passing candidate live. Nil means not wired yet.
-	Promote func(ctx context.Context, number int) error
+	Promote func(ctx context.Context, incident string, number int) error
 	// Surface is the list of paths a patch may touch.
 	Surface []string
 }
 
 // Apply implements the daemon's CandidateApplier contract.
-func (a *Applier) Apply(ctx context.Context, _ string, number int) error {
+func (a *Applier) Apply(ctx context.Context, incident string, number int) error {
 	if a.Diffs == nil || a.Patcher == nil {
 		return errors.New("candidate applier is not configured")
 	}
@@ -47,7 +47,7 @@ func (a *Applier) Apply(ctx context.Context, _ string, number int) error {
 	if a.Promote == nil {
 		return fmt.Errorf("#%d passed its tests but promotion is not wired", number)
 	}
-	if err := a.Promote(ctx, number); err != nil {
+	if err := a.Promote(ctx, incident, number); err != nil {
 		return fmt.Errorf("promote #%d: %w", number, err)
 	}
 	return nil

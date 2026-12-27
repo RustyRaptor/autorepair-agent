@@ -25,6 +25,14 @@ type Config struct {
 	TestCommand []string
 	// WebhookURL is the single Discord channel for every phase (Q6).
 	WebhookURL string
+	// SolverPath is the one file a candidate may change, relative to the workspace.
+	SolverPath string
+	// BaseImage is the cipher image a candidate layers onto.
+	BaseImage string
+	// QuadletPath is the cipher container unit the promotion rewrites.
+	QuadletPath string
+	// QuadletUnit is the systemd unit name of that quadlet.
+	QuadletUnit string
 }
 
 // Runner executes a host command; injectable for tests.

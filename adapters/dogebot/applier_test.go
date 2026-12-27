@@ -51,7 +51,7 @@ func TestApplyFailsWhenTestsFail(t *testing.T) {
 
 func TestApplyPromotesAPassingCandidate(t *testing.T) {
 	promoted := 0
-	a := &Applier{Diffs: &fakeDiffs{diff: candidateDiff}, Patcher: &fakePatcher{}, Promote: func(context.Context, int) error {
+	a := &Applier{Diffs: &fakeDiffs{diff: candidateDiff}, Patcher: &fakePatcher{}, Promote: func(context.Context, string, int) error {
 		promoted++
 		return nil
 	}}

@@ -4,10 +4,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/RustyRaptor/autorepair-agent/adapters/dogebot"
@@ -39,8 +41,25 @@ func run(args []string, out io.Writer) error {
 		return err
 	}
 	github := upstream.DefaultGitHub(os.Getenv("GITHUB_TOKEN"))
+	adapter := dogebot.New(cfg.Dogebot)
+	quadlet := &dogebot.Quadlet{Path: cfg.Dogebot.QuadletPath, Unit: cfg.Dogebot.QuadletUnit}
+	quadlet.CanaryFunc = func(ctx context.Context) error {
+		health, err := adapter.Probe(ctx)
+		if err != nil {
+			return fmt.Errorf("canary probe: %w", err)
+		}
+		if !health.OK {
+			return errors.New("canary: playback still failing")
+		}
+		return nil
+	}
+	builder := &dogebot.CandidateBuilder{
+		Workspace: cfg.Dogebot.WorkspaceDir, SolverPath: cfg.Dogebot.SolverPath,
+		BaseImage: cfg.Dogebot.BaseImage, Quadlet: quadlet,
+		Journal: dogebot.FileJournal{Path: filepath.Join(cfg.StateDir, "promote.json")},
+	}
 	d := &daemon.Daemon{
-		Adapter: dogebot.New(cfg.Dogebot),
+		Adapter: adapter,
 		Store:   store.New(cfg.StateDir),
 		Config:  daemon.DefaultConfig(),
 		Log:     out,
@@ -50,6 +69,9 @@ func run(args []string, out io.Writer) error {
 		Candidates: &dogebot.Applier{
 			Diffs:   github,
 			Patcher: &dogebot.PatchTester{Workspace: cfg.Dogebot.WorkspaceDir, TestCommand: cfg.Dogebot.TestCommand},
+			Promote: func(ctx context.Context, incident string, _ int) error {
+				return builder.Promote(ctx, incident)
+			},
 		},
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
