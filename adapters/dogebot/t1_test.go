@@ -13,6 +13,7 @@ import (
 	"github.com/RustyRaptor/autorepair-agent/internal/core"
 	"github.com/RustyRaptor/autorepair-agent/internal/daemon"
 	"github.com/RustyRaptor/autorepair-agent/internal/llm"
+	"github.com/RustyRaptor/autorepair-agent/internal/promote"
 	"github.com/RustyRaptor/autorepair-agent/internal/store"
 	"github.com/RustyRaptor/autorepair-agent/internal/upstream"
 )
@@ -163,5 +164,76 @@ func TestT1CanaryFailureRollsBackByteIdentical(t *testing.T) {
 	session, _ := d.Store.Load()
 	if session.Phase != core.PhasePatchLLM || session.Attempts != 1 {
 		t.Fatalf("a rollback must keep the phase with the attempt counted: %+v", session)
+	}
+}
+
+// T1-3: a crash mid-promotion is rolled back by Recover on the next start.
+func TestT1CrashMidPromotionRecoversOnStart(t *testing.T) {
+	s := newSim(t)
+	q := &Quadlet{Path: s.unit, Unit: "u.service", Run: s.run}
+	j := FileJournal{Path: filepath.Join(s.root, "promote.json")}
+	// A previous run journaled the promotion and then died after the apply.
+	if err := j.Save(context.Background(), promote.Record{Incident: "inc", Previous: "localhost/cipher:old", Candidate: "localhost/cipher:new"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.unit, []byte("[Container]\nImage=localhost/cipher:new\nExec=x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := promote.Recover(context.Background(), q, j); err != nil {
+		t.Fatal(err)
+	}
+	unit, err := os.ReadFile(s.unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(unit), "Image=localhost/cipher:old") {
+		t.Fatalf("crashed promotion not rolled back: %s", unit)
+	}
+	if _, ok, _ := j.Load(context.Background()); ok {
+		t.Fatal("journal not cleared after recovery")
+	}
+}
+
+// T1-5: a model answer with no diff block is counted, not applied.
+func TestT1GarbageModelAnswerIsCountedNotApplied(t *testing.T) {
+	s := newSim(t)
+	loop := s.patchLoop()
+	loop.Session = func(_ context.Context, _ string) (llm.PatchSession, error) {
+		return &PatchSession{
+			Client: &fakeCompleter{answer: "I could not find a fix."}, Run: s.run,
+			Workspace: s.workspace, TestCommand: []string{"bun", "test"}, Prompt: "fix",
+		}, nil
+	}
+	d := s.daemon()
+	d.Patcher = loop
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	unit, _ := os.ReadFile(s.unit)
+	if !strings.Contains(string(unit), "Image=localhost/cipher:old") {
+		t.Fatalf("a garbage answer promoted something: %s", unit)
+	}
+	session, _ := d.Store.Load()
+	if session.Attempts != 1 || session.Phase != core.PhasePatchLLM {
+		t.Fatalf("garbage answer not counted: %+v", session)
+	}
+}
+
+// T1-4: five failed patch attempts give up, notify and close the incident.
+func TestT1PatchBudgetExhaustionGivesUpCleanly(t *testing.T) {
+	s := newSim(t)
+	s.canaryErr = errors.New("canary failed")
+	d := s.daemon()
+	clock := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+	d.Now = func() time.Time { return clock }
+	for i := 0; i < 5; i++ {
+		if _, err := d.Tick(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		clock = clock.Add(15 * time.Minute)
+	}
+	session, _ := d.Store.Load()
+	if session.Phase != core.PhaseDetect || session.Incident != "" {
+		t.Fatalf("exhaustion must reset the loop: %+v", session)
 	}
 }
