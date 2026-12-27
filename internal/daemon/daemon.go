@@ -38,6 +38,17 @@ type CandidateApplier interface {
 	Apply(ctx context.Context, incident string, number int) error
 }
 
+// ModelSearch is phase 3: the restricted model search that returns a PR number
+// (0 for none). Nil means phase 3 is not wired yet.
+type ModelSearch interface {
+	Select(ctx context.Context, failure ports.Failure, repos []ports.Upstream) (int, error)
+}
+
+// Patcher is phase 4: author, test and promote a patch. Nil means not wired.
+type Patcher interface {
+	Patch(ctx context.Context, incident string, productionError string) error
+}
+
 // Daemon owns one adapter and the loop around it.
 type Daemon struct {
 	Adapter ports.Adapter
@@ -51,6 +62,10 @@ type Daemon struct {
 	Threshold float64
 	// Candidates applies and tests a matched PR. Nil leaves phase 2 discovery-only.
 	Candidates CandidateApplier
+	// Model runs the phase-3 restricted search. Nil leaves phase 3 unwired.
+	Model ModelSearch
+	// Patcher runs the phase-4 sandbox loop. Nil leaves phase 4 unwired.
+	Patcher Patcher
 }
 
 // Run loops until the context ends.
@@ -77,18 +92,22 @@ func (d *Daemon) Tick(ctx context.Context) (bool, error) {
 	if !session.Due(now) {
 		return false, nil
 	}
-	switch session.Phase {
-	case core.PhaseDetect:
+	return d.dispatch(ctx, session, now)
+}
+
+// dispatch picks the phase's action, or reports it as not wired.
+func (d *Daemon) dispatch(ctx context.Context, session core.Session, now time.Time) (bool, error) {
+	switch {
+	case session.Phase == core.PhaseDetect:
 		return d.detect(ctx, session, now)
-	case core.PhaseRecover:
+	case session.Phase == core.PhaseRecover:
 		return d.recover(ctx, session, now)
-	case core.PhaseSearchDeterministic:
-		if d.Finder == nil {
-			return d.notWired(ctx, session, now)
-		}
+	case session.Phase == core.PhaseSearchDeterministic && d.Finder != nil:
 		return d.search(ctx, session, now)
-	case core.PhaseSearchLLM, core.PhasePatchLLM:
-		return d.notWired(ctx, session, now)
+	case session.Phase == core.PhaseSearchLLM && d.Model != nil:
+		return d.modelSearch(ctx, session, now)
+	case session.Phase == core.PhasePatchLLM && d.Patcher != nil:
+		return d.patch(ctx, session, now)
 	default:
 		return d.notWired(ctx, session, now)
 	}
@@ -187,6 +206,38 @@ func (d *Daemon) search(ctx context.Context, session core.Session, now time.Time
 		d.logf("notify: %v", err)
 	}
 	return true, d.step(ctx, session, core.Event{Kind: core.EvAttemptSucceeded, Incident: session.Incident}, now, "candidate", fmt.Sprintf("#%d promoted", top.Number))
+}
+
+// modelSearch is phase 3: ask the model to pick a PR, then apply it the same
+// way phase 2 does.
+func (d *Daemon) modelSearch(ctx context.Context, session core.Session, now time.Time) (bool, error) {
+	failure, err := d.currentFailure(ctx)
+	if err != nil {
+		return true, d.failAttempt(ctx, session, now, "read failure: "+err.Error())
+	}
+	number, err := d.Model.Select(ctx, failure, d.Adapter.Upstreams())
+	if err != nil {
+		return true, d.failAttempt(ctx, session, now, "model search: "+err.Error())
+	}
+	if number == 0 {
+		return true, d.failAttempt(ctx, session, now, "model found no related PR")
+	}
+	if d.Candidates == nil {
+		return true, d.failAttempt(ctx, session, now, fmt.Sprintf("model chose #%d; applying is not wired", number))
+	}
+	if err := d.Candidates.Apply(ctx, session.Incident, number); err != nil {
+		return true, d.failAttempt(ctx, session, now, fmt.Sprintf("model PR #%d rejected: %v", number, err))
+	}
+	return true, d.step(ctx, session, core.Event{Kind: core.EvAttemptSucceeded, Incident: session.Incident}, now, "model-search", fmt.Sprintf("#%d promoted", number))
+}
+
+// patch is phase 4: author, test and promote, feeding a production error back
+// when a promoted patch is rolled back.
+func (d *Daemon) patch(ctx context.Context, session core.Session, now time.Time) (bool, error) {
+	if err := d.Patcher.Patch(ctx, session.Incident, session.LastProductionError); err != nil {
+		return true, d.failAttempt(ctx, session, now, "patch: "+err.Error())
+	}
+	return true, d.step(ctx, session, core.Event{Kind: core.EvAttemptSucceeded, Incident: session.Incident}, now, "patch", "promoted")
 }
 
 // currentFailure reads the newest failure from the adapter.

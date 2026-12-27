@@ -110,6 +110,9 @@ type Session struct {
 	Incident            string    `json:"incident,omitempty"`
 	Status              string    `json:"status,omitempty"`
 	ConsecutiveFailures int       `json:"consecutive_failures,omitempty"`
+	// LastProductionError carries a rolled-back patch's failure into the next
+	// phase-4 attempt.
+	LastProductionError string `json:"last_production_error,omitempty"`
 }
 
 // SessionVersion is bumped when a field changes meaning.

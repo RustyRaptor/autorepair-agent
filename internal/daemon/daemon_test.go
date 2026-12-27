@@ -282,3 +282,91 @@ func TestRejectedCandidateKeepsThePhaseAndCountsTheAttempt(t *testing.T) {
 		t.Fatalf("session %+v", session)
 	}
 }
+
+type fakeModel struct {
+	number int
+	err    error
+}
+
+func (f *fakeModel) Select(context.Context, ports.Failure, []ports.Upstream) (int, error) {
+	return f.number, f.err
+}
+
+type fakePatcher struct {
+	err    error
+	calls  int
+	prodIn string
+}
+
+func (f *fakePatcher) Patch(_ context.Context, _ string, prodErr string) error {
+	f.calls++
+	f.prodIn = prodErr
+	return f.err
+}
+
+func phaseReady(t *testing.T, phase core.Phase) *Daemon {
+	t.Helper()
+	a := &fakeAdapter{failures: []ports.Failure{{Class: ports.ClassChallenge, Text: "Error solving n challenge request"}}}
+	d := newDaemon(t, a)
+	if err := d.Store.Save(core.Session{Version: core.SessionVersion, Phase: phase, Incident: "inc", LastProductionError: "canary failed: trace x"}); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestModelSearchAppliesTheChosenPR(t *testing.T) {
+	ap := &fakeApplier{}
+	d := phaseReady(t, core.PhaseSearchLLM)
+	d.Model = &fakeModel{number: 77}
+	d.Candidates = ap
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ap.number != 77 {
+		t.Fatalf("applier got %d", ap.number)
+	}
+	session, _ := d.Store.Load()
+	if session.Phase != core.PhaseDetect {
+		t.Fatalf("session %+v", session)
+	}
+}
+
+func TestModelSearchWithNoPRCountsTheAttempt(t *testing.T) {
+	d := phaseReady(t, core.PhaseSearchLLM)
+	d.Model = &fakeModel{number: 0}
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	session, _ := d.Store.Load()
+	if session.Attempts != 1 || session.Phase != core.PhaseSearchLLM {
+		t.Fatalf("session %+v", session)
+	}
+}
+
+func TestPatchPhasePassesTheProductionErrorToThePatcher(t *testing.T) {
+	d := phaseReady(t, core.PhasePatchLLM)
+	p := &fakePatcher{}
+	d.Patcher = p
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if p.calls != 1 || p.prodIn != "canary failed: trace x" {
+		t.Fatalf("patcher got prodErr %q calls %d", p.prodIn, p.calls)
+	}
+	session, _ := d.Store.Load()
+	if session.Phase != core.PhaseDetect {
+		t.Fatalf("session %+v", session)
+	}
+}
+
+func TestPatchFailureCountsTheAttempt(t *testing.T) {
+	d := phaseReady(t, core.PhasePatchLLM)
+	d.Patcher = &fakePatcher{err: errors.New("tests failed")}
+	if _, err := d.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	session, _ := d.Store.Load()
+	if session.Attempts != 1 || session.Phase != core.PhasePatchLLM {
+		t.Fatalf("session %+v", session)
+	}
+}
