@@ -245,13 +245,17 @@ func (a *Adapter) requestProbe(ctx context.Context, id string) error {
 	return nil
 }
 
+// probeWait bounds how long a playback canary may take. The bot answers on its
+// own selftest schedule, so this is minutes, not seconds.
+const probeWait = 200
+
 // awaitVerdict polls the result mailbox until the bot answers for this id.
 func (a *Adapter) awaitVerdict(ctx context.Context, id string) (string, error) {
-	for i := 0; i < 30; i++ {
+	for i := 0; i < probeWait; i++ {
 		select {
 		case <-ctx.Done():
 			return "", fmt.Errorf("probe canceled: %w", ctx.Err())
-		case <-time.After(time.Second):
+		case <-time.After(2 * time.Second):
 		}
 		raw, err := a.healthFile(ctx, "music-result")
 		if err != nil {
