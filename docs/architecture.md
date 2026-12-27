@@ -1,6 +1,6 @@
 # autorepair-agent — architecture
 
-Status: **draft — awaiting gate 2** (2026-12-26). Implements `requirements.md` rev 2.
+Status: **gate 2 approved 2026-12-26** (A1 decided: adapters compiled in). Implements `requirements.md` rev 2.
 Repository: `github.com/RustyRaptor/autorepair-agent`.
 
 ## 1. Repository layout
@@ -152,11 +152,16 @@ N-2 → §4 · N-3 → core has no model port in phases 0–2 · N-4/N-5 → §6
 N-6 → §7 · N-7 → §2 budgets · N-8 → §9 · N-9 → §10 · N-10 → gate ·
 N-11 → §6 brokered search.
 
-## 12. Open decision for this gate
+## 12. Decisions taken at gate 2
 
-**A1 — how adapters are loaded.** *Compiled in (recommended)*: adapters are Go
-packages registered in `cmd/autorepaird`; one binary, type-safe ports, no
-runtime plugin API. Alternative: separate binaries behind gRPC, which buys
-independent deploys at the cost of a protocol, versioning and a second process
-per adapter. Music has one adapter on one host, so compiled in is the smaller
-thing that works; add the RPC seam only when a second host needs it.
+**A1 — adapters are compiled in.** An adapter is a Go package under
+`adapters/<name>` whose constructor is called from `cmd/autorepaird`; one binary,
+type-safe ports, no runtime plugin API. Rejected: separate adapter binaries
+behind gRPC, which buys independent deploys at the cost of a protocol, its
+versioning and a second process per adapter. Music is one adapter on one host;
+add the RPC seam only when a second host needs an adapter.
+
+**A2 — the phase machine is a pure function over a persisted `Session`.** No
+clock, no I/O; `Step(Session, Event, now, Budgets)` returns the next session and
+one `Action`. The shell maps actions to ports. This is what makes the budgets
+and the phase transitions testable without a daemon.

@@ -9,8 +9,9 @@ The first adapter is Discord music playback (`dogebot` + Lavalink + EJS).
 
 ## Design documents
 
-- [requirements.md](requirements.md) — the phase 0-4 model, budgets, non-functional requirements (gate 1, approved)
-- [architecture.md](architecture.md) — layout, phase machine, adapter ports, sandboxes, rollback (gate 2, draft)
+- [docs/requirements.md](docs/requirements.md) — the phase 0-4 model, budgets, non-functional requirements (gate 1, approved)
+- [docs/architecture.md](docs/architecture.md) — layout, phase machine, adapter ports, sandboxes, rollback (gate 2, approved)
+- [docs/implementation.md](docs/implementation.md) — build plan and the gate each step must pass (gate 3, draft)
 
 ## Status
 

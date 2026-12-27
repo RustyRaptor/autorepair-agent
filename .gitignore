@@ -1,0 +1,6 @@
+bin/
+.tools/
+coverage.out
+report.json
+mutesting.log
+*.log
